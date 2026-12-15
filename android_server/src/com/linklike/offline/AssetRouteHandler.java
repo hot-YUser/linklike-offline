@@ -36,8 +36,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class AssetRouteHandler {
     private static final String TAG = "LinkLikeAsset";
     private static final int ENTRY_SIZE = 44; // 26B name + 2B vol + 8B offset + 8B length
-    private static final long REDIRECT_TTL_MS = 25L * 60L * 1000L; // 25 min (GitHub signed CDN URL TTL is ~60 min)
-    private static final String USER_AGENT = "LinkLikeOffline/6.5.1";
+    private static final long REDIRECT_TTL_MS = 30L * 60L * 1000L; // 30 min (GitHub signed CDN URL TTL is ~60 min)
+    private static final String USER_AGENT = "LinkLikeOffline/6.5.2";
 
     public static final class PackMeta {
         public final int id;
@@ -113,7 +113,8 @@ public final class AssetRouteHandler {
     private final Context ctx;
     private final ConfigStore config;
     private final File externalBaseDir;
-    private final File privatePacksDir;
+    private final File internalPacksDir;
+    private final File externalPacksDir;
 
     // Embedded semantic index & manifest (loaded once from APK assets/offline_init/)
     private byte[] embeddedIdxBytes;
@@ -128,8 +129,9 @@ public final class AssetRouteHandler {
     private volatile String[] legacyPackFilenames;
     private volatile long lastPackProbeMs = 0L;
 
-    // 302 redirect cache, auto-promote burst detector & telemetry
+    // 302 redirect cache (single-flight), auto-promote burst detector & telemetry
     private final ConcurrentHashMap<String, ResolvedUrl> redirectCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> resolveLocks = new ConcurrentHashMap<>();
     private final AtomicLong remoteHitCount = new AtomicLong(0);
     private final AtomicLong remoteBytesDownloaded = new AtomicLong(0);
     private final AtomicLong remoteFailCount = new AtomicLong(0);
@@ -174,9 +176,10 @@ public final class AssetRouteHandler {
         this.ctx = ctx;
         this.config = config;
         this.externalBaseDir = externalBaseDir;
-        this.privatePacksDir = externalBaseDir != null ? new File(externalBaseDir, "offline_packs") : null;
-        if (this.privatePacksDir != null && !this.privatePacksDir.exists()) {
-            this.privatePacksDir.mkdirs();
+        this.internalPacksDir = ctx != null ? new File(ctx.getFilesDir(), "offline_packs") : null;
+        this.externalPacksDir = externalBaseDir != null ? new File(externalBaseDir, "offline_packs") : null;
+        if (this.internalPacksDir != null && !this.internalPacksDir.exists()) {
+            this.internalPacksDir.mkdirs();
         }
         loadEmbeddedSemanticIndex();
         reloadPackIndex();
@@ -254,7 +257,21 @@ public final class AssetRouteHandler {
     }
 
     public File getPrivatePacksDir() {
-        return privatePacksDir;
+        // Direct internal F2FS/ext4 flash (zero FUSE overhead -> full UFS write speed)
+        return internalPacksDir != null ? internalPacksDir : externalPacksDir;
+    }
+
+    public File getExternalPacksDir() {
+        return externalPacksDir;
+    }
+
+    public boolean needsFirstRunWelcome() {
+        if (semanticPacks.length == 0) return false;
+        if (countInstalledSemanticPacks() > 0) return false;
+        if (legacyIdxBytes != null) return false;
+        if (config.lanUrl != null && !config.lanUrl.trim().isEmpty()) return false;
+        if (externalBaseDir != null && new File(externalBaseDir, ".preloaded_full").isFile()) return false;
+        return true;
     }
 
     public void clearRedirectCache() {
@@ -285,7 +302,8 @@ public final class AssetRouteHandler {
     public File findLocalSemanticPack(PackMeta p) {
         if (p == null || p.filename == null || p.filename.isEmpty()) return null;
         File[] dirs = new File[]{
-            privatePacksDir,
+            internalPacksDir,
+            externalPacksDir,
             (config.llpackDir != null && !config.llpackDir.isEmpty()) ? new File(config.llpackDir) : null,
             new File("/sdcard/Download/LinkLikeOffline"),
             new File("/sdcard/LinkLikeOffline")
@@ -331,8 +349,11 @@ public final class AssetRouteHandler {
         }
         candidates.add(new File("/sdcard/Download/LinkLikeOffline"));
         candidates.add(new File("/sdcard/LinkLikeOffline"));
-        if (privatePacksDir != null) {
-            candidates.add(privatePacksDir);
+        if (internalPacksDir != null) {
+            candidates.add(internalPacksDir);
+        }
+        if (externalPacksDir != null) {
+            candidates.add(externalPacksDir);
         }
 
         for (File dir : candidates) {
@@ -635,8 +656,71 @@ public final class AssetRouteHandler {
     }
 
     /**
+     * Single-flight 302 CDN URL resolver: ensures only 1 request hits github.com when
+     * 24-32 parallel chunk workers start fetching the same pack concurrently.
+     */
+    public String resolveDirectUrl(PackMeta pack, String mirror) {
+        if (pack == null || mirror == null) return null;
+        String origUrl = mirror + "/" + pack.filename;
+        long now = System.currentTimeMillis();
+        ResolvedUrl cached = redirectCache.get(origUrl);
+        if (cached != null && cached.expiresAtMs > now) {
+            return cached.url;
+        }
+        Object lock = resolveLocks.computeIfAbsent(origUrl, k -> new Object());
+        synchronized (lock) {
+            now = System.currentTimeMillis();
+            cached = redirectCache.get(origUrl);
+            if (cached != null && cached.expiresAtMs > now) {
+                return cached.url;
+            }
+            String curUrl = origUrl;
+            for (int hop = 0; hop < 6; hop++) {
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection) new URL(curUrl).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(12000);
+                    conn.setRequestProperty("User-Agent", USER_AGENT);
+                    conn.setRequestProperty("Accept-Encoding", "identity");
+                    conn.setRequestProperty("Range", "bytes=0-0");
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        drainQuietly(conn);
+                        if (loc == null || loc.isEmpty()) return null;
+                        curUrl = new URL(new URL(curUrl), loc).toString();
+                        continue;
+                    }
+                    drainQuietly(conn);
+                    if (code == 206 || code == 200) {
+                        if (!curUrl.equals(origUrl)) {
+                            redirectCache.put(origUrl, new ResolvedUrl(curUrl, System.currentTimeMillis() + REDIRECT_TTL_MS));
+                        }
+                        return curUrl;
+                    }
+                    lastRemoteError = "HTTP " + code + " on " + origUrl;
+                    return null;
+                } catch (Exception e) {
+                    lastRemoteError = e.getClass().getSimpleName() + ": " + e.getMessage();
+                    if (conn != null) conn.disconnect();
+                    return null;
+                }
+            }
+            return null;
+        }
+    }
+
+    public void invalidateDirectUrl(PackMeta pack, String mirror) {
+        if (pack == null || mirror == null) return;
+        redirectCache.remove(mirror + "/" + pack.filename);
+    }
+
+    /**
      * Opens a verified HTTP Range stream [rangeStart..rangeEnd] (inclusive) from the configured
-     * remote mirrors with 302 CDN URL caching, automatic expiry refresh, and multi-mirror failover.
+     * remote mirrors with single-flight 302 CDN URL caching, automatic expiry refresh, and failover.
      */
     public RemoteStream openRemoteRangeStream(PackMeta pack, long rangeStart, long rangeEnd, int readTimeoutMs) {
         if (pack == null || rangeStart < 0 || rangeEnd < rangeStart || rangeEnd >= pack.size) return null;
@@ -647,23 +731,22 @@ public final class AssetRouteHandler {
         for (String mirror : mirrors) {
             String origUrl = mirror + "/" + pack.filename;
             for (int attempt = 0; attempt < 2; attempt++) {
-                long now = System.currentTimeMillis();
-                ResolvedUrl cached = (attempt == 0) ? redirectCache.get(origUrl) : null;
-                boolean usedCache = cached != null && cached.expiresAtMs > now;
-                String startUrl = usedCache ? cached.url : origUrl;
+                String startUrl = (attempt == 0) ? resolveDirectUrl(pack, mirror) : null;
+                boolean usedResolved = (startUrl != null && !startUrl.equals(origUrl));
+                if (startUrl == null) startUrl = origUrl;
 
                 RemoteStream rs = fetchRangeFollowingRedirects(startUrl, origUrl, pack.size, rangeStart, expectedLen, rangeVal, readTimeoutMs, mirror);
                 if (rs != null) {
                     return rs;
                 }
-                if (usedCache) {
+                if (usedResolved) {
                     // Cached signed CDN URL likely expired; evict and immediately retry from origUrl
                     redirectCache.remove(origUrl);
                     continue;
                 }
                 if (attempt == 0) {
                     try {
-                        Thread.sleep(400L);
+                        Thread.sleep(300L);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         return null;

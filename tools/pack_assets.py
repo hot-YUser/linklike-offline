@@ -32,7 +32,7 @@ from pathlib import Path
 IDX_MAGIC = b"LLPKIDX1"
 DEFAULT_LEGACY_MAX_VOL_BYTES = 4 * 1024 * 1024 * 1024 - (4 * 1024 * 1024)  # 4 GiB - 4 MiB
 DEFAULT_SEMANTIC_MAX_VOL_BYTES = 2044 * 1024 * 1024  # 2 GiB - 4 MiB (GitHub Release <2 GiB safe)
-DEFAULT_REMOTE_MIRROR = "https://github.com/hot-YUser/linklike-offline/releases/download/v6.5.1-assets"
+DEFAULT_REMOTE_MIRROR = "https://github.com/hot-YUser/linklike-offline/releases/download/v6.5-assets"
 RESOURCE_VERSION = "R2606100"
 
 # Official CRC32-BE directory tags decoded from catalog.sqlite column K / T

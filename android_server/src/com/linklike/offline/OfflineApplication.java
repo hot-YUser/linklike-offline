@@ -1,9 +1,13 @@
 package com.linklike.offline;
 
+import android.app.Activity;
 import android.app.Application;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
+import android.os.Bundle;
 import android.util.Log;
+import android.view.View;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -34,6 +38,9 @@ public final class OfflineApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        // Expand HttpURLConnection Keep-Alive socket pool BEFORE first network call for Gigabit parallel downloads
+        System.setProperty("http.keepAlive", "true");
+        System.setProperty("http.maxConnections", "64");
         try {
             bootstrap();
         } catch (Exception e) {
@@ -59,7 +66,7 @@ public final class OfflineApplication extends Application {
 
         String variant = "v650";
         int serverPort = ConfigStore.DEFAULT_PORT;
-        String appVersion = "6.5.1";
+        String appVersion = "6.5.2";
         try {
             JSONObject vj = new JSONObject(readAssetText("offline_init/variant.json"));
             variant = vj.optString("variant", variant);
@@ -132,17 +139,74 @@ public final class OfflineApplication extends Application {
         config.applyVariantInfo(variant, serverPort, appVersion);
         SaveStore store = new SaveStore(this, masterRo);
         AssetRouteHandler assetHandler = new AssetRouteHandler(this, config, extFiles);
-        PackDownloadManager packDownloader = new PackDownloadManager(assetHandler);
+        PackDownloadManager packDownloader = new PackDownloadManager(assetHandler, config);
         assetHandler.setPackDownloader(packDownloader);
         M1ApiHandler apiHandler = new M1ApiHandler(store, config);
 
         serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, packDownloader, apiHandler);
         serverInstance.start();
 
+        // 4b. Auto-present Offline Console welcome prompt once on brand-new installs with no local packs
+        registerFirstLaunchGuide(config, assetHandler);
+
         // 5. Load libv65hook.so & install all v6.5 runtime hooks before Unity starts
         boolean hookOk = NativeBridge.init(this, config, store, assetHandler);
         Log.i(TAG, "OfflineApplication bootstrap complete [" + variant + " / " + getPackageName() +
               " / hooks=" + hookOk + "]. Server on 127.0.0.1:" + serverPort);
+    }
+
+    private void registerFirstLaunchGuide(final ConfigStore config, final AssetRouteHandler assets) {
+        if (config.welcomePromptShown) return;
+        registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
+            private boolean scheduled = false;
+
+            @Override public void onActivityCreated(Activity a, Bundle b) {}
+            @Override public void onActivityStarted(Activity a) {}
+            @Override public void onActivityPaused(Activity a) {}
+            @Override public void onActivityStopped(Activity a) {}
+            @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+            @Override public void onActivityDestroyed(Activity a) {}
+
+            @Override
+            public void onActivityResumed(final Activity activity) {
+                if (scheduled || config.welcomePromptShown) return;
+                if (activity instanceof OfflineConsoleActivity) return;
+                if (!assets.needsFirstRunWelcome()) return;
+                final View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+                if (decor == null) return;
+                scheduled = true;
+                final Runnable waitFocus = new Runnable() {
+                    int tries = 0;
+
+                    @Override
+                    public void run() {
+                        if (config.welcomePromptShown || activity.isFinishing() || activity.isDestroyed()) return;
+                        // Wait until system notification permission dialog is dismissed and Unity Title screen has focus
+                        if (!activity.hasWindowFocus()) {
+                            if (++tries < 80) {
+                                decor.postDelayed(this, 500L);
+                            } else {
+                                scheduled = false;
+                            }
+                            return;
+                        }
+                        if (!assets.needsFirstRunWelcome()) return;
+                        config.welcomePromptShown = true;
+                        config.save();
+                        try {
+                            Intent i = new Intent(activity, OfflineConsoleActivity.class);
+                            i.putExtra("welcome", true);
+                            i.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                            activity.startActivity(i);
+                            Log.i(TAG, "Opened first-launch Offline Console welcome guide");
+                        } catch (Throwable t) {
+                            Log.w(TAG, "Failed launching first-run console guide: " + t);
+                        }
+                    }
+                };
+                decor.postDelayed(waitFocus, 900L);
+            }
+        });
     }
 
     private static String unityEncode(String s) throws Exception {

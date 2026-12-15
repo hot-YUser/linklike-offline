@@ -1,6 +1,6 @@
-# Link! Like! Love Live! 真・最終離線全功能紀念版（v6.5.1）
+# Link! Like! Love Live! 真・最終離線全功能紀念版（v6.5.2）
 
-本專案以唯讀歸檔（`lovelive_archive`）為唯一來源，建置免 Root、完全脫離官方伺服器的單一終極離線 Android APK（`arm64-v8a`、`リンクラ` `v6.5.1`），內建 **30 個語意資源包遠端按需自動下載（裝完即玩）** 與多模式本機離線切換，並提供雙包名選擇。
+本專案以唯讀歸檔（`lovelive_archive`）為唯一來源，建置免 Root、完全脫離官方伺服器的單一終極離線 Android APK（`arm64-v8a`、`リンクラ` `v6.5.2`），內建 **30 個語意資源包多連線高速下載（對應共用資產 Release `v6.5-assets`）**、首次啟動離線控制台導覽與多模式本機離線切換，並提供雙包名選擇。
 
 ## 套件版本選擇
 
@@ -8,12 +8,12 @@
 
 | 參數 | 輸出檔案 | 套件名（Package ID） | 內嵌本機埠 | 適用對象 |
 | :--- | :--- | :--- | :--- | :--- |
-| `--package main` | `out/linklike-v6.5.1-arm64.apk` | `com.oddno.lovelive` | `18492` | 直接以主包名安裝的使用者 |
-| `--package offline` | `out/linklike-v6.5.1-offline-arm64.apk` | `com.oddno.lovelive.offline` | `18493` | 欲保留手機既有官方版本、獨立並存安裝的使用者 |
+| `--package main` | `out/linklike-v6.5.2-arm64.apk` | `com.oddno.lovelive` | `18492` | 直接以主包名安裝的使用者 |
+| `--package offline` | `out/linklike-v6.5.2-offline-arm64.apk` | `com.oddno.lovelive.offline` | `18493` | 欲保留手機既有官方版本、獨立並存安裝的使用者 |
 
 ## 核心特色
 
-* **裝完即玩（內嵌索引＋雲端邊玩邊載）**：APK 內嵌全 54,508 筆資源的語意索引（`assets.idx`＋`pack_manifest.json`），無須預先手動傳輸 30.52 GiB 資源包，亦無須開啟額外系統檔案權限。安裝後點開即透過 HTTP Range 精準按需下載啟動與瀏覽到的單一資源，自動寫入手機本機快取（載過即永久離線）。
+* **首次啟動引導＋多連線高速分塊下載器**：首次開啟若裝置尚無本機資源包，會主動彈出離線控制台導覽，提供「核心精選（7 包・5.63 GiB）」、「全部 30 包（30.52 GiB）」或「暫不下載先邊玩邊載」三種選擇。下載引擎採 **32 連線（最高可調 48）Work-Stealing 平行分塊（4 MiB 動態分塊＋慢連線自動熔斷重試＋512 KiB 緩衝直寫內部快閃記憶體＋背景獨立 SHA-256 校驗＋302 單飛轉址快取）**，同 `x.y` 版本共用 `v6.5-assets` 資產 Release，支援精準整批進度條、實時網速／剩餘時間估算與斷點續傳。
 * **30 個模組化語意資源包與內建離線下載器**：依官方資產結構自然劃分為「核心與介面」、「卡片與 3D」、「音樂與語音」、「影片與演出」四大類共 30 包（每包 144 MiB ～ 1.94 GiB）。可於遊戲內離線控制台一鍵下載「核心精選」、單獨下載特定模組，或下載完整 30.52 GiB 離線包，全程支援斷點續傳、SHA-256 校驗與多鏡像自動備援。
 * **單一融合紀念體驗**：保留官方最終版全套紀念內容（65 首 Home BGM 播放器、卡片鑑賞頁 MiniChara Spine、貼紙 `スクフェス` 分頁、製作名單與權利表記），同時完整還原營運時期全部互動機能（頂部 `Chapter RANK SS` 傳送門、`?` 快速手冊、首頁左上「初心者ミッション」、個人檔案雙頁 `フレンドカード設定` 助戰卡切換、成員粉絲等級 5 類細項與排行榜、完整 7 日登入獎勵流程）。
 * **融合頂欄與五鍵底欄**：
@@ -41,8 +41,8 @@
 
 ### 一般玩家安裝
 
-1. 前往 [Releases](https://github.com/hot-YUser/linklike-offline/releases/latest) 下載任一 APK（`linklike-v6.5.1-arm64.apk` 或獨立並存版 `linklike-v6.5.1-offline-arm64.apk`）。
-2. 安裝至 `arm64-v8a` Android 裝置並直接開啟，遊戲會自動按需下載啟動與遊玩資源。
+1. 前往 [Releases](https://github.com/hot-YUser/linklike-offline/releases/latest) 下載任一 APK（`linklike-v6.5.2-arm64.apk` 或獨立並存版 `linklike-v6.5.2-offline-arm64.apk`）。
+2. 安裝至 `arm64-v8a` Android 裝置並直接開啟，首次進入會主動彈出離線控制台，可立即以多連線高速下載核心精選／完整離線包，或關閉後直接邊玩邊載。
 3. 若想完整斷網離線，開啟遊戲內「離線控制台 → 語意資源包與離線下載」，依需求下載「核心精選」、指定分類或全部 30 包即可。
 
 ### 從原始歸檔自行建置

@@ -18,26 +18,28 @@ public final class ConfigStore {
     public static final String RESOURCE_VERSION = "R2606100@MVUWvzmloZqHgjY6LMlGtcDXYQ==";
     public static final String SERVER_DATE_ISO = "2026-06-30T02:00:00Z";
     public static final String ENDLESS_DATE_ISO = "9999-12-30T14:59:59Z";
-    public static final String DEFAULT_REMOTE_MIRROR = "https://github.com/hot-YUser/linklike-offline/releases/download/v6.5.1-assets";
+    public static final String DEFAULT_REMOTE_MIRROR = "https://github.com/hot-YUser/linklike-offline/releases/download/v6.5-assets";
     private static final long DOTNET_EPOCH_TICKS = 621355968000000000L;
     private static final long FIXED_CLOSING_UTC_MS = 1782784800000L; // 2026-06-30T02:00:00Z (11:00 JST / 10:00 UTC+8)
-    private static final int CURRENT_CONFIG_VERSION = 3;
+    private static final int CURRENT_CONFIG_VERSION = 4;
 
     private final File configFile;
 
     // Build identity (read from assets/offline_init/variant.json)
     public volatile String variant = "v650";
     public volatile int serverPort = DEFAULT_PORT;
-    public volatile String appVersion = "6.5.1";
+    public volatile String appVersion = "6.5.2";
     public volatile String packageId = "com.oddno.lovelive";
 
-    // Asset routing
+    // Asset routing & high-speed downloader
     public volatile String assetMode = "auto"; // auto | llpack | lan | dir | remote
     public volatile String lanUrl = "";
     public volatile String llpackDir = "/sdcard/Download/LinkLikeOffline";
     public volatile String rawDir = "/sdcard/Download/LinkLikeOffline/D";
     public volatile boolean remoteAutoDownload = true;
     public volatile boolean autoPromotePacks = true;
+    public volatile int downloadConcurrency = 32; // Parallel Range workers (8 | 16 | 24 | 32 | 48)
+    public volatile boolean welcomePromptShown = false;
     public volatile String remoteMirrors = DEFAULT_REMOTE_MIRROR;
 
     // Gameplay & archival mode
@@ -163,10 +165,14 @@ public final class ConfigStore {
                 rawDir = o.optString("rawDir", "/sdcard/Download/LinkLikeOffline/D");
                 remoteAutoDownload = o.optBoolean("remoteAutoDownload", true);
                 autoPromotePacks = o.optBoolean("autoPromotePacks", true);
+                downloadConcurrency = Math.max(4, Math.min(64, o.optInt("downloadConcurrency", 32)));
+                welcomePromptShown = o.optBoolean("welcomePromptShown", false);
                 remoteMirrors = o.optString("remoteMirrors", DEFAULT_REMOTE_MIRROR);
-                if (ver < 3) {
+                if (ver < 4) {
                     if (remoteMirrors == null || remoteMirrors.trim().isEmpty()) {
                         remoteMirrors = DEFAULT_REMOTE_MIRROR;
+                    } else if (remoteMirrors.contains("/releases/download/v6.5.1-assets")) {
+                        remoteMirrors = remoteMirrors.replace("/releases/download/v6.5.1-assets", "/releases/download/v6.5-assets");
                     }
                     remoteAutoDownload = true;
                     migrated = true;
@@ -224,6 +230,8 @@ public final class ConfigStore {
             o.put("rawDir", rawDir);
             o.put("remoteAutoDownload", remoteAutoDownload);
             o.put("autoPromotePacks", autoPromotePacks);
+            o.put("downloadConcurrency", downloadConcurrency);
+            o.put("welcomePromptShown", welcomePromptShown);
             o.put("remoteMirrors", remoteMirrors);
             o.put("unlockAll", unlockAll);
             o.put("maxAllLevels", maxAllLevels);

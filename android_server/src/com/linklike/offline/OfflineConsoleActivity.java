@@ -52,7 +52,8 @@ public final class OfflineConsoleActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
 
         int port = OfflineApplication.getActivePort();
-        String baseUrl = "http://127.0.0.1:" + port + "/ui";
+        boolean isWelcome = getIntent() != null && getIntent().getBooleanExtra("welcome", false);
+        String baseUrl = "http://127.0.0.1:" + port + (isWelcome ? "/ui?welcome=1" : "/ui");
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -101,6 +102,11 @@ public final class OfflineConsoleActivity extends Activity {
         ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
 
         webView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void closeConsole() {
+                runOnUiThread(() -> finish());
+            }
+
             @JavascriptInterface
             public boolean hasAllFilesAccess() {
                 return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();

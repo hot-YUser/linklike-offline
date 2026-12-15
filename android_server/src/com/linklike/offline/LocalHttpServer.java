@@ -184,9 +184,10 @@ public final class LocalHttpServer {
                 // Route 3: Local management UI & debug endpoints
                 if (path.equals("/ui") || path.equals("/")) {
                     boolean savedBanner = query.contains("saved=1");
+                    boolean welcomeMode = query.contains("welcome=1");
                     String importState = query.contains("import=ok") ? "ok" : (query.contains("import=fail") ? "fail" : "");
                     writeResponse(out, 200, "text/html; charset=utf-8",
-                        renderUiHtml(savedBanner, importState).getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                        renderUiHtml(savedBanner, importState, welcomeMode).getBytes(StandardCharsets.UTF_8), null, keepAlive);
                     if (!keepAlive) return;
                     continue;
                 }
@@ -421,6 +422,11 @@ public final class LocalHttpServer {
         if (f.containsKey("llpackDir")) config.llpackDir = f.get("llpackDir");
         if (f.containsKey("rawDir")) config.rawDir = f.get("rawDir");
         if (f.containsKey("remoteMirrors")) config.remoteMirrors = f.get("remoteMirrors");
+        if (f.containsKey("downloadConcurrency")) {
+            try {
+                config.downloadConcurrency = Math.max(4, Math.min(64, Integer.parseInt(f.get("downloadConcurrency"))));
+            } catch (Exception ignored) {}
+        }
         if (f.containsKey("homeBgmMode")) config.homeBgmMode = f.get("homeBgmMode");
         if (f.containsKey("timeMode")) {
             config.timeMode = f.get("timeMode");
@@ -564,11 +570,11 @@ public final class LocalHttpServer {
         return count;
     }
 
-    private String renderUiHtml(boolean savedBanner, String importState) {
+    private String renderUiHtml(boolean savedBanner, String importState, boolean welcomeMode) {
         boolean hookOk = NativeBridge.isHooked();
         String assetSum = assets.getStatusSummary();
         boolean packOk = assetSum.startsWith("llpack active") || assetSum.contains("雲端邊玩邊載") || assetSum.startsWith("LAN active");
-        StringBuilder sb = new StringBuilder(12288);
+        StringBuilder sb = new StringBuilder(14336);
         sb.append("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>")
           .append("<title>リンクラ v6.5 離線控制台</title>")
           .append("<style>")
@@ -577,9 +583,10 @@ public final class LocalHttpServer {
           .append(".b-ok{background:#dcfce7;color:#166534;border:1px solid #bbf7d0}")
           .append(".b-err{background:#fee2e2;color:#991b1b;border:1px solid #fecaca}")
           .append(".card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px}")
+          .append(".card-welcome{background:#f0f7ff;border:1.5px solid #93c5fd}")
           .append("h3{margin:0 0 12px;font-size:15px;color:#0f172a;display:flex;align-items:center;justify-content:space-between;gap:8px}")
           .append(".pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:700}")
-          .append(".p-green{background:#dcfce7;color:#15803d}.p-amber{background:#fef3c7;color:#b45309}.p-red{background:#fee2e2;color:#b91c1c}.p-slate{background:#e2e8f0;color:#475569}")
+          .append(".p-green{background:#dcfce7;color:#15803d}.p-amber{background:#fef3c7;color:#b45309}.p-red{background:#fee2e2;color:#b91c1c}.p-slate{background:#e2e8f0;color:#475569}.p-blue{background:#dbeafe;color:#1d4ed8}")
           .append(".meta{font-size:13px;color:#475569;line-height:1.7}")
           .append(".grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}")
           .append(".stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px;text-align:center}")
@@ -594,10 +601,14 @@ public final class LocalHttpServer {
           .append("input[type=text],input[type=file],input[type=datetime-local],select,textarea{width:100%;padding:9px 10px;margin-top:4px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;color:#0f172a;font-family:inherit}")
           .append(".btnrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}")
           .append("button,.btn{display:inline-block;padding:10px 16px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;text-decoration:none;font-size:14px}")
-          .append(".btn-sm{padding:5px 11px;font-size:12px;border-radius:6px}")
+          .append(".btn-sm{padding:6px 12px;font-size:12px;border-radius:6px}")
           .append(".btn-ok{background:#16a34a}.btn-warn{background:#d97706}.btn-danger{background:#dc2626}.btn-ghost{background:#e2e8f0;color:#1e293b}")
-          .append(".pbar{width:100%;height:8px;background:#e2e8f0;border-radius:99px;overflow:hidden;margin:8px 0}")
-          .append(".pbar-in{height:100%;background:#2563eb;width:0;transition:width .3s}")
+          .append(".pbar{width:100%;height:10px;background:#e2e8f0;border-radius:99px;overflow:hidden;margin:8px 0}")
+          .append(".pbar-in{height:100%;background:#2563eb;width:0;transition:width .25s linear}")
+          .append(".pbar-sm{width:100%;height:5px;background:#e2e8f0;border-radius:99px;overflow:hidden;margin-top:5px}")
+          .append(".pbar-sm-in{height:100%;background:#2563eb;width:0;transition:width .25s linear}")
+          .append(".actsub{margin-top:8px;padding-top:8px;border-top:1px solid #e2e8f0;font-size:12px;color:#334155}")
+          .append(".actitem{margin-top:6px}.actitem-top{display:flex;justify-content:space-between;gap:8px}")
           .append("details.pkgrp{border:1px solid #e2e8f0;border-radius:10px;margin-top:8px;overflow:hidden}")
           .append("details.pkgrp summary{padding:10px 12px;background:#f8fafc;font-size:13px;font-weight:700;cursor:pointer;display:flex;justify-content:space-between;align-items:center;list-style:none}")
           .append(".pkrow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-top:1px solid #f1f5f9;font-size:13px}")
@@ -608,6 +619,21 @@ public final class LocalHttpServer {
         if (savedBanner) sb.append("<div class='banner b-ok'>設定已儲存並即時同步至遊戲核心</div>");
         if ("ok".equals(importState)) sb.append("<div class='banner b-ok'>存檔已還原，建議重新啟動遊戲套用完整資料</div>");
         if ("fail".equals(importState)) sb.append("<div class='banner b-err'>存檔匯入失敗（無效 SQLite 檔案）</div>");
+
+        if (welcomeMode) {
+            sb.append("<div class='card card-welcome' id=welcomeCard><h3><span>歡迎使用 リンクラ v")
+              .append(escapeHtml(config.appVersion))
+              .append(" 離線控制台</span><span class='pill p-blue'>首次啟動導覽</span></h3>")
+              .append("<div class=meta style='color:#1e293b'>這是遊戲內建的<b>離線控制台</b>，日後隨時可從「標題畫面右上選單」、「漢堡排 → メニュー」或「頂欄 <code>OFF-LINE</code> 圖標」再次開啟。<br>")
+              .append("目前裝置尚未下載離線資源包。雖然支援直接進遊戲邊玩邊載，但初次載入貼紙、劇情與轉蛋會明顯卡頓；建議現在先透過 <b>")
+              .append(config.downloadConcurrency)
+              .append(" 連線高速分塊引擎</b> 預載資源包（支援背景下載與斷點續傳）：</div>")
+              .append("<div class=btnrow>")
+              .append("<button type=button class='btn-ok' id=wBtnCore onclick=\"startWelcomeDl('core_rec')\">推薦：高速下載核心精選 (5.63 GB)</button>")
+              .append("<button type=button id=wBtnAll onclick=\"startWelcomeDl('all')\">完整離線：下載全部 30 包 (30.52 GB)</button>")
+              .append("<button type=button class='btn-ghost' onclick='closeConsole()'>暫不下載，先直接進遊戲</button>")
+              .append("</div></div>");
+        }
 
         // 1. System Status Card
         sb.append("<div class=card><h3><span>リンクラ v").append(escapeHtml(config.appVersion))
@@ -623,18 +649,22 @@ public final class LocalHttpServer {
           .append("<div class=stat><span>舞台過關</span><b>").append(store.countSaveTable("quest_clears")).append("</b></div>")
           .append("</div></div>");
 
-        // 1b. Semantic Pack Manager Card (Zero-permission App-private resumable download + on-demand streaming)
+        // 1b. Semantic Pack Manager Card (Multi-connection Gigabit resumable download + exact batch progress)
         sb.append("<div class=card id=packMgrCard><h3><span>語意資源包與離線下載</span><span class='pill p-slate' id=pmBadge>載入中</span></h3>")
-          .append("<div class=meta id=pmSummary>預設透過遠端鏡像按需邊玩邊載並自動快取，也可依分類將語意包完整預載至本機。</div>")
-          .append("<div id=pmActive style='display:none;margin-top:10px;padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px'>")
-          .append("<div style='display:flex;justify-content:space-between;font-size:13px;font-weight:600'><span id=pmActName></span><span id=pmActPct></span></div>")
+          .append("<div class=meta id=pmSummary>預設透過遠端鏡像按需邊玩邊載並自動快取，也可依分類多連線高速預載至本機。</div>")
+          .append("<div id=pmActive style='display:none;margin-top:10px;padding:12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px'>")
+          .append("<div style='display:flex;justify-content:space-between;align-items:baseline;font-size:13px;font-weight:700'><span id=pmActTitle></span><span id=pmActPct style='color:#1d4ed8;font-size:15px'></span></div>")
           .append("<div class=pbar><div class=pbar-in id=pmActBar></div></div>")
-          .append("<div style='display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#475569'><span id=pmActMeta></span>")
-          .append("<button type=button class='btn-sm btn-danger' onclick='cancelPackDl()'>暫停下載</button></div></div>")
+          .append("<div id=pmActMeta style='font-size:12px;color:#334155;line-height:1.6'></div>")
+          .append("<div id=pmActList class=actsub style='display:none'></div>")
+          .append("<div class=btnrow style='margin-top:10px'>")
+          .append("<button type=button class='btn-sm btn-danger' onclick='cancelPackDl()'>暫停下載</button>")
+          .append("<button type=button class='btn-sm btn-ghost' id=bgPlayBtn style='display:none' onclick='closeConsole()'>背景下載並返回遊戲</button>")
+          .append("</div></div>")
           .append("<div id=pmErr class='banner b-err' style='display:none;margin-top:10px;margin-bottom:0'></div>")
           .append("<div class=btnrow>")
-          .append("<button type=button class='btn-sm btn-ok' onclick=\"dlGroup('core_rec')\">下載核心精選</button>")
-          .append("<button type=button class='btn-sm' onclick=\"dlGroup('all')\">下載全部 30 包 (30.5 GiB)</button>")
+          .append("<button type=button class='btn-sm btn-ok' id=btnCoreRec onclick=\"dlGroup('core_rec')\">下載核心精選</button>")
+          .append("<button type=button class='btn-sm' id=btnAllPacks onclick=\"dlGroup('all')\">下載全部 30 包 (30.52 GB)</button>")
           .append("<button type=button class='btn-sm btn-ghost' id=permBtn style='display:none' onclick='openPerm()'>開啟共用目錄權限</button>")
           .append("</div><div id=pmGroups></div></div>");
 
@@ -710,6 +740,13 @@ public final class LocalHttpServer {
         sb.append("<div class=card><h3><span>資源路由設定</span></h3>")
           .append(toggleRow("remoteAutoDownload", "啟用雲端按需自動下載（免預載直接邊玩邊載）", config.remoteAutoDownload))
           .append(toggleRow("autoPromotePacks", "連續小檔請求自動高速預載該語意包（大幅加速貼紙／劇情／首啟）", config.autoPromotePacks))
+          .append("<label class=fl>高速下載併發連線數（1G 寬頻建議 32～48）</label><select name=downloadConcurrency>")
+          .append(opt("8", "8 連線（省電／行動網路）", String.valueOf(config.downloadConcurrency)))
+          .append(opt("16", "16 連線（一般 Wi-Fi）", String.valueOf(config.downloadConcurrency)))
+          .append(opt("24", "24 連線（高速）", String.valueOf(config.downloadConcurrency)))
+          .append(opt("32", "32 連線（1G 高速，預設）", String.valueOf(config.downloadConcurrency)))
+          .append(opt("48", "48 連線（千兆滿載）", String.valueOf(config.downloadConcurrency)))
+          .append("</select>")
           .append("<label class=fl>遠端資源鏡像清單（每行一個網址，依序自動備援）</label><textarea name=remoteMirrors rows=2>")
           .append(escapeHtml(config.remoteMirrors)).append("</textarea>")
           .append("<label class=fl>資源模式</label><select name=assetMode>")
@@ -750,44 +787,64 @@ public final class LocalHttpServer {
           .append("function toggleCustomTime(){var s=document.getElementById('timeMode');var w=document.getElementById('customTimeWrap');if(s&&w)w.style.display=(s.value==='custom'?'block':'none');}")
           .append("var G_ALL=[];(function(){var sel=document.getElementById('gachaPinSelect');if(!sel)return;for(var i=1;i<sel.options.length;i++){G_ALL.push([sel.options[i].value,sel.options[i].text]);}})();")
           .append("function filterGacha(){var q=(document.getElementById('gachaSearch').value||'').trim().toLowerCase();var sel=document.getElementById('gachaPinSelect');if(!sel)return;var cur=sel.value;sel.options.length=1;var hits=0;for(var i=0;i<G_ALL.length;i++){if(q===''||G_ALL[i][1].toLowerCase().indexOf(q)>=0){var o=document.createElement('option');o.value=G_ALL[i][0];o.text=G_ALL[i][1];if(o.value===cur)o.selected=true;sel.add(o);hits++;}}if(q!==''&&hits===1)sel.selectedIndex=1;}")
-          .append("function fmtSz(b){if(b>=1073741824)return (b/1073741824).toFixed(2)+' GiB';return (b/1048576).toFixed(1)+' MiB';}")
+          .append("function fmtSz(b){if(!b||b<0)b=0;if(b>=1073741824)return (b/1073741824).toFixed(2)+' GB';return (b/1048576).toFixed(1)+' MB';}")
+          .append("function fmtEta(s){if(s==null||s<0)return '';if(s<60)return '剩餘約 '+s+' 秒';var m=Math.floor(s/60),r=s%60;return '剩餘約 '+m+' 分 '+(r<10?'0':'')+r+' 秒';}")
+          .append("function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}")
           .append("function openPerm(){if(window.AndroidConsole)AndroidConsole.openAllFilesPermission();}")
+          .append("function closeConsole(){if(window.AndroidConsole&&AndroidConsole.closeConsole)AndroidConsole.closeConsole();}")
           .append("var PM_OPEN={},PM_TIMER=null;")
           .append("function dlPack(id){fetch('/_offline/pack_download?id='+id,{method:'POST'}).then(function(){refreshPacks();});}")
           .append("function dlGroup(g){fetch('/_offline/pack_download?group='+encodeURIComponent(g),{method:'POST'}).then(function(){refreshPacks();});}")
+          .append("function startWelcomeDl(g){var wc=document.getElementById('welcomeCard');if(wc)wc.style.display='none';dlGroup(g);var pm=document.getElementById('packMgrCard');if(pm)pm.scrollIntoView({behavior:'smooth'});}")
           .append("function cancelPackDl(){fetch('/_offline/pack_cancel',{method:'POST'}).then(function(){refreshPacks();});}")
           .append("function delPack(id){fetch('/_offline/pack_delete?id='+id,{method:'POST'}).then(function(){refreshPacks();});}")
           .append("function renderPacks(d){")
           .append("var b=document.getElementById('pmBadge'),s=document.getElementById('pmSummary'),act=document.getElementById('pmActive'),err=document.getElementById('pmErr'),gc=document.getElementById('pmGroups');")
           .append("if(!d||!d.packs||!d.packs.length){if(b)b.textContent='無索引';return;}")
+          .append("var bc=document.getElementById('btnCoreRec'),ba=document.getElementById('btnAllPacks'),wc=document.getElementById('wBtnCore'),wa=document.getElementById('wBtnAll');")
+          .append("if(bc&&d.core_rec_bytes>0)bc.textContent='下載核心精選 ('+d.core_rec_count+' 包 · '+fmtSz(d.core_rec_bytes)+')';")
+          .append("if(ba&&d.total_bytes>0)ba.textContent='下載全部 '+d.total_count+' 包 ('+fmtSz(d.total_bytes)+')';")
+          .append("if(wc&&d.core_rec_bytes>0)wc.textContent='推薦：高速下載核心精選 ('+d.core_rec_count+' 包 · '+fmtSz(d.core_rec_bytes)+')';")
+          .append("if(wa&&d.total_bytes>0)wa.textContent='完整離線：下載全部 '+d.total_count+' 包 ('+fmtSz(d.total_bytes)+')';")
           .append("b.textContent=d.installed_count+'/'+d.total_count+' 包本機離線';")
-          .append("b.className='pill '+(d.installed_count===d.total_count?'p-green':(d.active_state!=='idle'?'p-amber':'p-slate'));")
-          .append("s.textContent='已離線 '+fmtSz(d.installed_bytes)+' / '+fmtSz(d.total_bytes)+(d.remote_hits>0?' · 本次雲端載入 '+d.remote_hits+' 檔 ('+fmtSz(d.remote_bytes)+')':'');")
+          .append("b.className='pill '+(d.installed_count===d.total_count?'p-green':(d.is_busy?'p-amber':'p-slate'));")
+          .append("var eff=d.effective_bytes!=null?d.effective_bytes:d.installed_bytes;")
+          .append("s.textContent='已下載 '+fmtSz(eff)+' / '+fmtSz(d.total_bytes)+'（已校驗 '+d.installed_count+'/'+d.total_count+' 包）'+(d.remote_hits>0?' · 本次雲端按需 '+d.remote_hits+' 檔 ('+fmtSz(d.remote_bytes)+')':'');")
           .append("if(d.last_error){err.style.display='block';err.textContent='下載異常：'+d.last_error;}else{err.style.display='none';}")
-          .append("if(d.active_state!=='idle'&&d.active_pack_id>=0){")
-          .append("var ap=d.packs[d.active_pack_id];act.style.display='block';")
-          .append("var pct=d.active_total>0?Math.min(100,Math.round(d.active_done*100/d.active_total)):0;")
-          .append("document.getElementById('pmActName').textContent=(d.active_state==='verifying'?'校驗 SHA-256：':'下載中：')+(ap?ap.title:d.active_pack_id);")
-          .append("document.getElementById('pmActPct').textContent=pct+'%';")
-          .append("document.getElementById('pmActBar').style.width=pct+'%';")
-          .append("var spd=d.active_speed_bps>0?(' · '+(d.active_speed_bps/1048576).toFixed(1)+' MB/s'):'';")
-          .append("document.getElementById('pmActMeta').textContent=fmtSz(d.active_done)+' / '+fmtSz(d.active_total)+spd+(d.queue_count>0?' · 佇列 '+d.queue_count+' 包':'');")
+          .append("if(d.is_busy&&d.batch_total_bytes>0){")
+          .append("act.style.display='block';")
+          .append("var bpct=Math.min(100,Math.max(0,(d.batch_done_bytes*100)/d.batch_total_bytes));")
+          .append("var stateTxt=d.active_state==='verifying'?'SHA-256 校驗中':'多連線高速下載中';")
+          .append("var wTxt=d.active_workers>0?(' · '+d.active_workers+' 連線'):'';")
+          .append("document.getElementById('pmActTitle').textContent=stateTxt+'（完成 '+d.batch_done_count+'/'+d.batch_total_count+' 包'+wTxt+'）';")
+          .append("document.getElementById('pmActPct').textContent=bpct.toFixed(1)+'%';")
+          .append("document.getElementById('pmActBar').style.width=bpct.toFixed(1)+'%';")
+          .append("var spdM=d.speed_bps>0?(d.speed_bps/1048576):0;")
+          .append("var spdTxt=spdM>0.05?(' · '+spdM.toFixed(1)+' MB/s ('+Math.round(d.speed_bps*8/1000000)+' Mbps)'):'';")
+          .append("var etaTxt=fmtEta(d.batch_eta_sec);if(etaTxt)etaTxt=' · '+etaTxt;")
+          .append("document.getElementById('pmActMeta').textContent=fmtSz(d.batch_done_bytes)+' / '+fmtSz(d.batch_total_bytes)+spdTxt+etaTxt;")
+          .append("var al=document.getElementById('pmActList');")
+          .append("if(d.active_packs&&d.active_packs.length){")
+          .append("var ah='';for(var ai=0;ai<d.active_packs.length;ai++){var ap=d.active_packs[ai];var tag=ap.state==='verifying'?'校驗 ':'下載 ';ah+='<div class=actitem><div class=actitem-top><span>'+tag+esc(ap.title)+'</span><span>'+fmtSz(ap.done)+' / '+fmtSz(ap.total)+' ('+ap.pct.toFixed(1)+'%)</span></div><div class=pbar-sm><div class=pbar-sm-in style=\"width:'+ap.pct.toFixed(1)+'%;background:'+(ap.state==='verifying'?'#16a34a':'#2563eb')+'\"></div></div></div>';}")
+          .append("al.innerHTML=ah;al.style.display='block';}else{al.style.display='none';}")
           .append("}else{act.style.display='none';}")
           .append("var order=['core','cards','audio','movie'],grps={};")
           .append("for(var i=0;i<d.packs.length;i++){var p=d.packs[i];if(!grps[p.group])grps[p.group]={label:p.group_label,items:[],sz:0,ins:0};grps[p.group].items.push(p);grps[p.group].sz+=p.size;if(p.status==='installed')grps[p.group].ins++;}")
           .append("var html='';for(var gi=0;gi<order.length;gi++){var gk=order[gi],g=grps[gk];if(!g)continue;")
           .append("html+='<details class=pkgrp'+(PM_OPEN[gk]?' open':'')+' ontoggle=\"PM_OPEN[\\''+gk+'\\']=this.open\"><summary><span>'+g.label+'（'+g.ins+'/'+g.items.length+' · '+fmtSz(g.sz)+'）</span><button type=button class=\"btn-sm btn-ghost\" onclick=\"event.preventDefault();event.stopPropagation();dlGroup(\\''+gk+'\\')\">整組下載</button></summary>';")
-          .append("for(var j=0;j<g.items.length;j++){var p=g.items[j];var stBadge,actBtn;")
+          .append("for(var j=0;j<g.items.length;j++){var p=g.items[j];var stBadge,actBtn,barHtml='';")
           .append("if(p.status==='installed'){stBadge='<span class=\"pill p-green\">已離線</span>';actBtn=p.deletable?'<button type=button class=\"btn-sm btn-ghost\" onclick=\"delPack('+p.id+')\">移除</button>':'';}")
-          .append("else if(p.status==='downloading'||p.status==='verifying'){stBadge='<span class=\"pill p-amber\">'+(p.status==='verifying'?'校驗中':'下載中')+'</span>';actBtn='';}")
-          .append("else if(p.status==='queued'){stBadge='<span class=\"pill p-amber\">佇列中</span>';actBtn='';}")
-          .append("else if(p.status==='partial'){stBadge='<span class=\"pill p-amber\">續傳 '+Math.round(p.part_bytes*100/p.size)+'%</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">續傳</button>';}")
+          .append("else if(p.status==='downloading'){stBadge='<span class=\"pill p-amber\">'+p.pct.toFixed(1)+'%</span>';actBtn='';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:'+p.pct.toFixed(1)+'%\"></div></div>';}")
+          .append("else if(p.status==='verifying'){stBadge='<span class=\"pill p-amber\">校驗中</span>';actBtn='';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:100%;background:#16a34a\"></div></div>';}")
+          .append("else if(p.status==='queued'){stBadge='<span class=\"pill p-amber\">排隊中</span>';actBtn='';}")
+          .append("else if(p.status==='partial'){stBadge='<span class=\"pill p-amber\">續傳 '+p.pct.toFixed(0)+'%</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">續傳</button>';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:'+p.pct.toFixed(1)+'%;background:#d97706\"></div></div>';}")
           .append("else{stBadge='<span class=\"pill p-slate\">雲端按需</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">下載</button>';}")
-          .append("html+='<div class=pkrow><div class=pkinfo><div class=pktitle>'+p.title+'</div><div class=pksub>'+p.filename+' · '+fmtSz(p.size)+' · '+p.file_count+' 檔'+(p.error?' · <b style=color:#b91c1c>'+p.error+'</b>':'')+'</div></div>'+stBadge+actBtn+'</div>';}")
+          .append("var subSz=(p.status==='downloading'||p.status==='partial')?(fmtSz(p.done_bytes)+' / '+fmtSz(p.size)):fmtSz(p.size);")
+          .append("html+='<div class=pkrow><div class=pkinfo><div class=pktitle>'+esc(p.title)+'</div><div class=pksub>'+esc(p.filename)+' · '+subSz+' · '+p.file_count+' 檔'+(p.error?' · <b style=color:#b91c1c>'+esc(p.error)+'</b>':'')+'</div>'+barHtml+'</div>'+stBadge+actBtn+'</div>';}")
           .append("html+='</details>';}gc.innerHTML=html;")
-          .append("if(PM_TIMER){clearTimeout(PM_TIMER);PM_TIMER=null;}if(d.active_state!=='idle'||d.queue_count>0){PM_TIMER=setTimeout(refreshPacks,1200);}}")
+          .append("if(PM_TIMER){clearTimeout(PM_TIMER);PM_TIMER=null;}if(d.is_busy){PM_TIMER=setTimeout(refreshPacks,650);}}")
           .append("function refreshPacks(){fetch('/_offline/packs_status').then(function(r){return r.json();}).then(renderPacks).catch(function(){});}")
-          .append("(function(){if(window.AndroidConsole&&!AndroidConsole.hasAllFilesAccess()){var pb=document.getElementById('permBtn');if(pb)pb.style.display='inline-block';}refreshPacks();})();")
+          .append("(function(){if(window.AndroidConsole){if(!AndroidConsole.hasAllFilesAccess()){var pb=document.getElementById('permBtn');if(pb)pb.style.display='inline-block';}var bg=document.getElementById('bgPlayBtn');if(bg)bg.style.display='inline-block';}refreshPacks();})();")
           .append("</script></body></html>");
         return sb.toString();
     }
