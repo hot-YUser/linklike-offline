@@ -1,6 +1,6 @@
-# Link! Like! Love Live! 真・最終離線全功能紀念版（v6.5.2）
+# Link! Like! Love Live! 真・最終離線全功能紀念版（v6.5.3）
 
-本專案以唯讀歸檔（`lovelive_archive`）為唯一來源，建置免 Root、完全脫離官方伺服器的單一終極離線 Android APK（`arm64-v8a`、`リンクラ` `v6.5.2`），內建 **30 個語意資源包多連線高速下載（對應共用資產 Release `v6.5-assets`）**、首次啟動離線控制台導覽與多模式本機離線切換，並提供雙包名選擇。
+本專案以唯讀歸檔（`lovelive_archive`）為唯一來源，建置免 Root、完全脫離官方伺服器的單一終極離線 Android APK（`arm64-v8a`、`リンクラ` `v6.5.3`），內建 **30 個語意資源包多連線高速下載（對應共用資產 Release `v6.5-assets`）**、首次啟動離線控制台導覽與多模式本機離線切換，並提供雙包名選擇。
 
 ## 套件版本選擇
 
@@ -8,8 +8,8 @@
 
 | 參數 | 輸出檔案 | 套件名（Package ID） | 內嵌本機埠 | 適用對象 |
 | :--- | :--- | :--- | :--- | :--- |
-| `--package main` | `out/linklike-v6.5.2-arm64.apk` | `com.oddno.lovelive` | `18492` | 直接以主包名安裝的使用者 |
-| `--package offline` | `out/linklike-v6.5.2-offline-arm64.apk` | `com.oddno.lovelive.offline` | `18493` | 欲保留手機既有官方版本、獨立並存安裝的使用者 |
+| `--package main` | `out/linklike-v6.5.3-arm64.apk` | `com.oddno.lovelive` | `18492` | 直接以主包名安裝的使用者 |
+| `--package offline` | `out/linklike-v6.5.3-offline-arm64.apk` | `com.oddno.lovelive.offline` | `18493` | 欲保留手機既有官方版本、獨立並存安裝的使用者 |
 
 ## 核心特色
 
@@ -41,7 +41,7 @@
 
 ### 一般玩家安裝
 
-1. 前往 [Releases](https://github.com/hot-YUser/linklike-offline/releases/latest) 下載任一 APK（`linklike-v6.5.2-arm64.apk` 或獨立並存版 `linklike-v6.5.2-offline-arm64.apk`）。
+1. 前往 [Releases](https://github.com/hot-YUser/linklike-offline/releases/latest) 下載任一 APK（`linklike-v6.5.3-arm64.apk` 或獨立並存版 `linklike-v6.5.3-offline-arm64.apk`）。
 2. 安裝至 `arm64-v8a` Android 裝置並直接開啟，首次進入會主動彈出離線控制台，可立即以多連線高速下載核心精選／完整離線包，或關閉後直接邊玩邊載。
 3. 若想完整斷網離線，開啟遊戲內「離線控制台 → 語意資源包與離線下載」，依需求下載「核心精選」、指定分類或全部 30 包即可。
 

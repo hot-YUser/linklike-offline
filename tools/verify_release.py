@@ -39,7 +39,7 @@ SAVE_AND_RUNTIME_TABLES = {
     "card_progress", "shop_purchases", "present_box", "sqlite_master", "AssetSizes",
 }
 
-APP_VERSION = "6.5.2"
+APP_VERSION = "6.5.3"
 
 PACKAGE_SPECS = {
     "main": {

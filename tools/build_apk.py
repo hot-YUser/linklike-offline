@@ -28,8 +28,8 @@ import zipfile
 from pathlib import Path
 
 APP_LABEL = "リンクラ"
-APP_VERSION = "6.5.2"
-VERSION_CODE = "116502"
+APP_VERSION = "6.5.3"
+VERSION_CODE = "116503"
 
 
 def _detect_sdk_root() -> Path:
@@ -243,11 +243,12 @@ def patch_manifest_and_res(
     manifest_path = dec_dir / "AndroidManifest.xml"
     xml = manifest_path.read_text(encoding="utf-8")
 
-    # 1. Remove Split APK requirements
+    # 1. Remove Split APK requirements & force internalOnly install location
     xml = re.sub(r'\s+android:requiredSplitTypes="[^"]*"', "", xml)
     xml = re.sub(r'\s+android:splitTypes="[^"]*"', "", xml)
     xml = re.sub(r'\s+android:isSplitRequired="[^"]*"', "", xml)
-    xml = re.sub(r'<meta-data\s+android:name="com\.android\.vending\.splits\.required"[^>]*/>', "", xml)
+    xml = re.sub(r'android:installLocation="[^"]*"', 'android:installLocation="internalOnly"', xml)
+    xml = re.sub(r'<meta-data\s+android:name="com\.android\.vending\.splits(?:\.required)?"[^>]*/>', "", xml)
     xml = re.sub(r'<meta-data\s+android:name="com\.android\.vending\.derived\.apk\.id"[^>]*/>', "", xml)
 
     # 1b. Side-by-side package ID isolation when building com.oddno.lovelive.offline
@@ -474,6 +475,8 @@ def assemble_unified_apk(
             zi = zipfile.ZipInfo(name)
             zi.date_time = (2026, 6, 30, 12, 0, 0)
             zi.compress_type = compress_type
+            zi.create_system = 3
+            zi.external_attr = 0o100644 << 16
             zout.writestr(zi, data)
             written.add(name)
 
@@ -534,7 +537,7 @@ def align_and_sign(unsigned_apk: Path, final_apk: Path, proj: Path) -> None:
 
     zipalign_bin = BUILD_TOOLS / "zipalign"
     if zipalign_bin.is_file():
-        run([str(zipalign_bin), "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
+        run([str(zipalign_bin), "-f", "-P", "16", "4", str(unsigned_apk), str(aligned_apk)])
     else:
         win_stage = proj / "build" / "_sign_tmp"
         shutil.rmtree(win_stage, ignore_errors=True)
@@ -545,7 +548,7 @@ def align_and_sign(unsigned_apk: Path, final_apk: Path, proj: Path) -> None:
 
         run([
             str(BUILD_TOOLS / "zipalign.exe"),
-            "-f", "-p", "4",
+            "-f", "-P", "16", "4",
             to_win_path(st_unsigned),
             to_win_path(st_aligned),
         ])

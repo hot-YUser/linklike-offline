@@ -9,6 +9,7 @@ import org.json.JSONObject;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -142,7 +143,7 @@ public final class LocalHttpServer {
                     if (res == 0) {
                         addLog("ASSET 404 " + method + " " + path);
                         Log.w(TAG, "[ASSET 404] " + method + " " + path);
-                        writeResponse(out, 404, "text/plain", "Not Found".getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                        writeResponse(out, 404, "application/octet-stream", new byte[0], null, keepAlive);
                     } else {
                         addLog("ASSET OK " + method + " " + path);
                         if (res == 2) keepAlive = false;
@@ -552,20 +553,39 @@ public final class LocalHttpServer {
     }
 
     private int clearHotCache() {
+        int removed = 0;
         File ext = ctx.getExternalFilesDir(null);
-        if (ext == null) ext = ctx.getFilesDir();
-        File dDir = new File(ext, "D");
-        return deleteChildren(dDir);
+        if (ext != null) {
+            File dDir = new File(ext, "D");
+            removed += deleteFilesOnly(dDir);
+            if (!dDir.exists()) dDir.mkdirs();
+        }
+        File intD = new File(ctx.getFilesDir(), "D");
+        if (intD.isDirectory()) {
+            removed += deleteFilesOnly(intD);
+        }
+        // Schedule clean catalog reset on next launch (before Unity opens SQLCipher) so F=1 entries re-populate cleanly
+        try {
+            File offlineDir = new File(ctx.getFilesDir(), "offline");
+            if (!offlineDir.exists()) offlineDir.mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(new File(offlineDir, ".reset_catalog"))) {
+                fos.write('1');
+            }
+        } catch (Exception ignored) {}
+        return removed;
     }
 
-    private int deleteChildren(File dir) {
+    private int deleteFilesOnly(File dir) {
         if (dir == null || !dir.isDirectory()) return 0;
         int count = 0;
         File[] list = dir.listFiles();
         if (list == null) return 0;
         for (File f : list) {
-            if (f.isDirectory()) count += deleteChildren(f);
-            if (f.delete()) count++;
+            if (f.isDirectory()) {
+                count += deleteFilesOnly(f);
+            } else if (f.delete()) {
+                count++;
+            }
         }
         return count;
     }

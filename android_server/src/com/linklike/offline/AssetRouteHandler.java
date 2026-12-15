@@ -22,22 +22,28 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Unified multi-source asset router serving /android/{xx}/{name} and /raw/{xx}/{name}:
- *   1. Local App cache (files/D/{xx}/{name})
- *   2. Local semantic .llpack bundles (App-private offline_packs/ or public Download/LinkLikeOffline/)
- *   3. Local legacy 8-volume .llpack bundles (assets.idx + assets_00..07.llpack)
- *   4. Mode B: LAN static asset server (lan_asset_server.py)
- *   5. Mode C: Scattered public rawDir
- *   6. Mode R: On-demand Remote HTTP Range over semantic .llpack mirrors (zero-wait play-while-downloading)
+ *   1. Local semantic .llpack bundles (App-private offline_packs/ or public Download/LinkLikeOffline/)
+ *   2. Local legacy 8-volume .llpack bundles (assets.idx + assets_00..07.llpack)
+ *   3. Mode B: LAN static asset server (lan_asset_server.py)
+ *   4. Mode C: Scattered public rawDir (validated against expected index length)
+ *   5. Mode R: On-demand Remote HTTP Range over semantic .llpack mirrors (zero-wait play-while-downloading)
+ *
+ * NOTE: Never serve Unity's own writable download destination (externalBaseDir/D/) back over HTTP,
+ * because Unity streams/retries directly into files/D/ and partial/404 remnants there would otherwise
+ * create a permanent self-poisoning retry loop.
  */
 public final class AssetRouteHandler {
     private static final String TAG = "LinkLikeAsset";
     private static final int ENTRY_SIZE = 44; // 26B name + 2B vol + 8B offset + 8B length
     private static final long REDIRECT_TTL_MS = 30L * 60L * 1000L; // 30 min (GitHub signed CDN URL TTL is ~60 min)
-    private static final String USER_AGENT = "LinkLikeOffline/6.5.2";
+    private static final String USER_AGENT = "LinkLikeOffline/6.5.3";
 
     public static final class PackMeta {
         public final int id;
@@ -128,6 +134,15 @@ public final class AssetRouteHandler {
     private volatile File legacyPackDir;
     private volatile String[] legacyPackFilenames;
     private volatile long lastPackProbeMs = 0L;
+
+    // Shared pool for parallel single-file on-demand streaming (>= 1 MiB audio/video/bundles)
+    private static final int STREAM_CHUNK_BYTES = 1024 * 1024; // 1 MiB per striped slice
+    private static final int STREAM_WINDOW = 8;                // 8 concurrent Keep-Alive Range flows (~8 MiB RAM max)
+    private final ExecutorService remoteStreamPool = Executors.newFixedThreadPool(16, r -> {
+        Thread t = new Thread(r, "LinkLike-Stream");
+        t.setDaemon(true);
+        return t;
+    });
 
     // 302 redirect cache (single-flight), auto-promote burst detector & telemetry
     private final ConcurrentHashMap<String, ResolvedUrl> redirectCache = new ConcurrentHashMap<>();
@@ -454,15 +469,15 @@ public final class AssetRouteHandler {
     public String ensureCachedToDisk(String cacheName, int resourceType) {
         if (cacheName == null || cacheName.length() < 4 || externalBaseDir == null) return "";
         String sub = cacheName.substring(0, 2);
+        long[] semLoc = findInIndex(embeddedIdxBytes, embeddedIdxCount, cacheName);
         File dst = new File(externalBaseDir, "D/" + sub + "/" + cacheName);
-        if (dst.isFile() && dst.length() > 0) {
+        if (dst.isFile() && (semLoc != null ? dst.length() == semLoc[2] : dst.length() > 0)) {
             return dst.getAbsolutePath();
         }
 
         String mode = config.assetMode == null ? "auto" : config.assetMode;
 
         // 1a. Try Local Semantic .llpack
-        long[] semLoc = findInIndex(embeddedIdxBytes, embeddedIdxCount, cacheName);
         if (("auto".equals(mode) || "llpack".equals(mode)) && semLoc != null) {
             PackMeta pm = getSemanticPack((int) semLoc[0]);
             File localPack = findLocalSemanticPack(pm);
@@ -529,25 +544,93 @@ public final class AssetRouteHandler {
         return new File(dir, String.format(Locale.US, "assets_%02d.llpack", volId));
     }
 
+    private byte[] fetchRemoteSliceBytes(PackMeta pm, long absStart, int len) {
+        long absEnd = absStart + len - 1L;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            RemoteStream rs = openRemoteRangeStream(pm, absStart, absEnd, 12000);
+            if (rs == null) {
+                if (attempt >= 2) {
+                    for (String m : getEffectiveMirrors()) invalidateDirectUrl(pm, m);
+                }
+                continue;
+            }
+            byte[] out = new byte[len];
+            int off = 0;
+            boolean ok = false;
+            try {
+                while (off < len) {
+                    int r = rs.input.read(out, off, len - off);
+                    if (r <= 0) break;
+                    off += r;
+                }
+                ok = (off == len);
+            } catch (Exception ignored) {
+            } finally {
+                if (ok) rs.close();
+                else rs.abort();
+            }
+            if (ok) return out;
+            if (attempt >= 2) {
+                for (String m : getEffectiveMirrors()) invalidateDirectUrl(pm, m);
+            }
+        }
+        return null;
+    }
+
     private boolean downloadRemoteRangeToFile(PackMeta pm, long offset, long length, File dst) {
         File parent = dst.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
         File tmp = new File(dst.getAbsolutePath() + "." + Thread.currentThread().getId() + ".tmp");
-        try (RemoteStream rs = openRemoteRangeStream(pm, offset, offset + length - 1, 30000)) {
-            if (rs == null) return false;
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[65536];
-                long rem = length;
-                while (rem > 0) {
-                    int r = rs.input.read(buf, 0, (int) Math.min(buf.length, rem));
-                    if (r <= 0) break;
-                    fos.write(buf, 0, r);
-                    rem -= r;
+        try {
+            if (length >= STREAM_CHUNK_BYTES) {
+                List<String> mirrors = getEffectiveMirrors();
+                if (!mirrors.isEmpty()) resolveDirectUrl(pm, mirrors.get(0));
+                int numChunks = (int) ((length + STREAM_CHUNK_BYTES - 1L) / STREAM_CHUNK_BYTES);
+                @SuppressWarnings("unchecked")
+                Future<byte[]>[] futures = new Future[numChunks];
+                int nextSubmit = 0;
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                    while (nextSubmit < Math.min(STREAM_WINDOW, numChunks)) {
+                        final int idx = nextSubmit++;
+                        final long cStart = offset + (long) idx * STREAM_CHUNK_BYTES;
+                        final int cLen = (int) Math.min(STREAM_CHUNK_BYTES, length - (long) idx * STREAM_CHUNK_BYTES);
+                        futures[idx] = remoteStreamPool.submit(() -> fetchRemoteSliceBytes(pm, cStart, cLen));
+                    }
+                    for (int i = 0; i < numChunks; i++) {
+                        if (nextSubmit < numChunks) {
+                            final int idx = nextSubmit++;
+                            final long cStart = offset + (long) idx * STREAM_CHUNK_BYTES;
+                            final int cLen = (int) Math.min(STREAM_CHUNK_BYTES, length - (long) idx * STREAM_CHUNK_BYTES);
+                            futures[idx] = remoteStreamPool.submit(() -> fetchRemoteSliceBytes(pm, cStart, cLen));
+                        }
+                        byte[] chunk = futures[i].get();
+                        futures[i] = null;
+                        if (chunk == null) {
+                            for (int k = i + 1; k < numChunks; k++) if (futures[k] != null) futures[k].cancel(true);
+                            tmp.delete();
+                            return false;
+                        }
+                        fos.write(chunk);
+                    }
                 }
-                if (rem != 0) {
-                    rs.abort();
-                    tmp.delete();
-                    return false;
+            } else {
+                try (RemoteStream rs = openRemoteRangeStream(pm, offset, offset + length - 1, 30000)) {
+                    if (rs == null) return false;
+                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                        byte[] buf = new byte[65536];
+                        long rem = length;
+                        while (rem > 0) {
+                            int r = rs.input.read(buf, 0, (int) Math.min(buf.length, rem));
+                            if (r <= 0) break;
+                            fos.write(buf, 0, r);
+                            rem -= r;
+                        }
+                        if (rem != 0) {
+                            rs.abort();
+                            tmp.delete();
+                            return false;
+                        }
+                    }
                 }
             }
             if (dst.exists()) dst.delete();
@@ -848,16 +931,10 @@ public final class AssetRouteHandler {
 
         String mode = config.assetMode == null ? "auto" : config.assetMode;
 
-        // 0. Fast-path: already cached inside App files/D/
-        if (externalBaseDir != null) {
-            File appCached = new File(externalBaseDir, "D/" + sub + "/" + name);
-            if (appCached.isFile() && appCached.canRead() && appCached.length() > 0) {
-                serveFromRandomAccess(appCached, 0, appCached.length(), rangeHeader, headOnly, keepAlive, out);
-                return 1;
-            }
-        }
-
-        // Look up once in embedded semantic index (O(log N) in-memory)
+        // Look up once in embedded semantic index (O(log N) in-memory).
+        // Never serve back Unity's own writable download cache (externalBaseDir/D/): if Unity is
+        // issuing an HTTP GET for this asset, its D/ copy is either missing, in-flight, or corrupt
+        // and must be replaced from an authoritative read-only source below.
         long[] semLoc = findInIndex(embeddedIdxBytes, embeddedIdxCount, name);
 
         // 1a. Try Local Semantic .llpack (complete file OR active downloading .part read-through)
@@ -898,10 +975,10 @@ public final class AssetRouteHandler {
             if (res > 0) return res;
         }
 
-        // 3. Try Mode Dir (scattered public directory)
+        // 3. Try Mode Dir (scattered public directory, validated against expected length)
         if ("auto".equals(mode) || "dir".equals(mode)) {
             File f = new File(config.rawDir + "/" + sub + "/" + name);
-            if (f.isFile() && f.canRead()) {
+            if (f.isFile() && f.canRead() && (semLoc == null || f.length() == semLoc[2])) {
                 serveFromRandomAccess(f, 0, f.length(), rangeHeader, headOnly, keepAlive, out);
                 return 1;
             }
@@ -967,6 +1044,11 @@ public final class AssetRouteHandler {
             return 1;
         }
 
+        // Large remote on-demand files (>= 1 MiB, e.g. BGM/song .awb, MV .usm): striped 8-conn parallel stream
+        if (sliceLen >= STREAM_CHUNK_BYTES) {
+            return serveLargeRemoteParallel(pm, baseOffset, totalLen, status, start, end, sliceLen, keepAlive, out);
+        }
+
         RemoteStream rs = openRemoteRangeStream(pm, baseOffset + start, baseOffset + end, 25000);
         if (rs == null) return 0;
 
@@ -996,6 +1078,58 @@ public final class AssetRouteHandler {
             } else {
                 rs.abort();
             }
+        }
+    }
+
+    private int serveLargeRemoteParallel(
+        PackMeta pm, long baseOffset, long totalLen, int status, long start, long end,
+        long sliceLen, boolean keepAlive, OutputStream out
+    ) throws IOException {
+        List<String> mirrors = getEffectiveMirrors();
+        if (!mirrors.isEmpty()) resolveDirectUrl(pm, mirrors.get(0));
+
+        int numChunks = (int) ((sliceLen + STREAM_CHUNK_BYTES - 1L) / STREAM_CHUNK_BYTES);
+        @SuppressWarnings("unchecked")
+        Future<byte[]>[] futures = new Future[numChunks];
+        int nextSubmit = 0;
+        boolean headersSent = false;
+        try {
+            while (nextSubmit < Math.min(STREAM_WINDOW, numChunks)) {
+                final int idx = nextSubmit++;
+                final long cStart = baseOffset + start + (long) idx * STREAM_CHUNK_BYTES;
+                final int cLen = (int) Math.min(STREAM_CHUNK_BYTES, sliceLen - (long) idx * STREAM_CHUNK_BYTES);
+                futures[idx] = remoteStreamPool.submit(() -> fetchRemoteSliceBytes(pm, cStart, cLen));
+            }
+            for (int i = 0; i < numChunks; i++) {
+                if (nextSubmit < numChunks) {
+                    final int idx = nextSubmit++;
+                    final long cStart = baseOffset + start + (long) idx * STREAM_CHUNK_BYTES;
+                    final int cLen = (int) Math.min(STREAM_CHUNK_BYTES, sliceLen - (long) idx * STREAM_CHUNK_BYTES);
+                    futures[idx] = remoteStreamPool.submit(() -> fetchRemoteSliceBytes(pm, cStart, cLen));
+                }
+                byte[] chunk = futures[i].get();
+                futures[i] = null;
+                if (chunk == null) {
+                    for (int k = i + 1; k < numChunks; k++) if (futures[k] != null) futures[k].cancel(true);
+                    return headersSent ? 2 : 0;
+                }
+                if (!headersSent) {
+                    writeAssetHeaders(out, status, start, end, totalLen, sliceLen, keepAlive);
+                    headersSent = true;
+                }
+                out.write(chunk);
+            }
+            out.flush();
+            remoteHitCount.incrementAndGet();
+            remoteBytesDownloaded.addAndGet(sliceLen);
+            return 1;
+        } catch (IOException ioe) {
+            for (int k = 0; k < numChunks; k++) if (futures[k] != null) futures[k].cancel(true);
+            throw ioe;
+        } catch (Exception e) {
+            for (int k = 0; k < numChunks; k++) if (futures[k] != null) futures[k].cancel(true);
+            Log.w(TAG, "Parallel remote stream failed for " + pm.filename + ": " + e);
+            return headersSent ? 2 : 0;
         }
     }
 

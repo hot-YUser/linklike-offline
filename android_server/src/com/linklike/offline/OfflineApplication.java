@@ -66,7 +66,7 @@ public final class OfflineApplication extends Application {
 
         String variant = "v650";
         int serverPort = ConfigStore.DEFAULT_PORT;
-        String appVersion = "6.5.2";
+        String appVersion = "6.5.3";
         try {
             JSONObject vj = new JSONObject(readAssetText("offline_init/variant.json"));
             variant = vj.optString("variant", variant);
@@ -115,7 +115,15 @@ public final class OfflineApplication extends Application {
         String masterFn = domains.getJSONObject("masterdata").getString("db_filename");
 
         extractAssetIfMissing("offline_init/M/" + settingsFn, new File(mDir, settingsFn));
-        if (usePreloadedCatalog) {
+        File resetCatalogMarker = new File(offlineDir, ".reset_catalog");
+        if (resetCatalogMarker.isFile()) {
+            new File(mDir, catalogFn + "-wal").delete();
+            new File(mDir, catalogFn + "-shm").delete();
+            new File(mDir, catalogFn + "-journal").delete();
+            extractAssetForce(usePreloadedCatalog ? ("offline_init/M_preloaded/" + catalogFn) : ("offline_init/M/" + catalogFn), new File(mDir, catalogFn));
+            resetCatalogMarker.delete();
+            Log.i(TAG, "Reset catalog DB to clean state after hot-cache clear");
+        } else if (usePreloadedCatalog) {
             extractAssetIfMissing("offline_init/M_preloaded/" + catalogFn, new File(mDir, catalogFn));
         } else {
             extractAssetIfMissing("offline_init/M/" + catalogFn, new File(mDir, catalogFn));
