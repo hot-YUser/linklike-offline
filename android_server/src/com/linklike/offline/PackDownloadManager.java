@@ -35,6 +35,7 @@ public final class PackDownloadManager {
     private volatile String activeState = "idle"; // idle | downloading | verifying
     private volatile String lastError = "";
     private volatile boolean cancelRequested = false;
+    private volatile boolean userPausedAutoPromote = false;
 
     public PackDownloadManager(AssetRouteHandler assets) {
         this.assets = assets;
@@ -53,15 +54,56 @@ public final class PackDownloadManager {
         packErrors.remove(packId);
         lastError = "";
         cancelRequested = false;
+        userPausedAutoPromote = false;
         queue.addLast(packId);
         ensureWorkerStartedLocked();
         return true;
+    }
+
+    /**
+     * Auto-promotes a multi-file semantic pack into a single high-speed sequential stream when
+     * AssetRouteHandler detects a burst of small Range requests (e.g. 5,265 stickers or 1,514 boot files).
+     */
+    public synchronized boolean enqueueAutoPack(int packId) {
+        if (userPausedAutoPromote) return false;
+        AssetRouteHandler.PackMeta[] all = assets.getSemanticPacks();
+        if (packId < 0 || packId >= all.length || all[packId] == null) return false;
+        AssetRouteHandler.PackMeta pm = all[packId];
+        if (pm.fileCount < 50) return false; // Never auto-promote sparse large video packs
+        if (assets.findLocalSemanticPack(pm) != null) return false;
+        if (activePackId == packId || queue.contains(packId)) return false;
+        if (packErrors.containsKey(packId)) return false;
+        cancelRequested = false;
+        queue.addFirst(packId); // Prioritize the pack the user's active screen is waiting on
+        ensureWorkerStartedLocked();
+        Log.i(TAG, "Auto-promoted burst pack -> " + pm.filename + " (" + pm.fileCount + " files, " + (pm.size / (1024 * 1024)) + " MiB)");
+        return true;
+    }
+
+    /**
+     * Returns the in-progress .part file if it already contains contiguous bytes [0..neededEndOffset)
+     * written sequentially by the active downloader, enabling instant local read-through.
+     */
+    public File getReadablePartFile(int packId, long neededEndOffset) {
+        if (downloadDir == null || neededEndOffset <= 0) return null;
+        if (activePackId != packId) return null;
+        String st = activeState;
+        if (!"downloading".equals(st) && !"verifying".equals(st)) return null;
+        if (activeDoneBytes < neededEndOffset) return null;
+        AssetRouteHandler.PackMeta[] all = assets.getSemanticPacks();
+        if (packId < 0 || packId >= all.length || all[packId] == null) return null;
+        File part = new File(downloadDir, all[packId].filename + ".part");
+        if (part.isFile() && part.canRead() && part.length() >= neededEndOffset) {
+            return part;
+        }
+        return null;
     }
 
     public synchronized int enqueueGroup(String group) {
         AssetRouteHandler.PackMeta[] all = assets.getSemanticPacks();
         int added = 0;
         cancelRequested = false;
+        userPausedAutoPromote = false;
         lastError = "";
         for (AssetRouteHandler.PackMeta pm : all) {
             if (pm == null) continue;
@@ -86,6 +128,7 @@ public final class PackDownloadManager {
 
     public synchronized void cancelAll() {
         cancelRequested = true;
+        userPausedAutoPromote = true;
         queue.clear();
     }
 

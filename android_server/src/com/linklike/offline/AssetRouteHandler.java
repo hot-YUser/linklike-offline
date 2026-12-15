@@ -128,12 +128,47 @@ public final class AssetRouteHandler {
     private volatile String[] legacyPackFilenames;
     private volatile long lastPackProbeMs = 0L;
 
-    // 302 redirect cache & telemetry
+    // 302 redirect cache, auto-promote burst detector & telemetry
     private final ConcurrentHashMap<String, ResolvedUrl> redirectCache = new ConcurrentHashMap<>();
     private final AtomicLong remoteHitCount = new AtomicLong(0);
     private final AtomicLong remoteBytesDownloaded = new AtomicLong(0);
     private final AtomicLong remoteFailCount = new AtomicLong(0);
     private volatile String lastRemoteError = "";
+    private volatile PackDownloadManager packDownloader;
+    private final Object burstLock = new Object();
+    private long[] burstWindowStart = new long[0];
+    private int[] burstCount = new int[0];
+
+    public void setPackDownloader(PackDownloadManager pdm) {
+        this.packDownloader = pdm;
+    }
+
+    private void recordRemoteBurst(PackMeta pm) {
+        PackDownloadManager pdm = this.packDownloader;
+        if (pdm == null || !config.autoPromotePacks || pm == null || pm.fileCount < 50) return;
+        int id = pm.id;
+        long now = System.currentTimeMillis();
+        boolean trigger = false;
+        synchronized (burstLock) {
+            if (burstCount.length <= id) {
+                int newLen = Math.max(semanticPacks.length, id + 1);
+                burstCount = new int[newLen];
+                burstWindowStart = new long[newLen];
+            }
+            if (now - burstWindowStart[id] > 15000L) {
+                burstWindowStart[id] = now;
+                burstCount[id] = 1;
+            } else {
+                burstCount[id]++;
+                if (burstCount[id] == 10) {
+                    trigger = true;
+                }
+            }
+        }
+        if (trigger) {
+            pdm.enqueueAutoPack(id);
+        }
+    }
 
     public AssetRouteHandler(Context ctx, ConfigStore config, File externalBaseDir) {
         this.ctx = ctx;
@@ -742,10 +777,13 @@ public final class AssetRouteHandler {
         // Look up once in embedded semantic index (O(log N) in-memory)
         long[] semLoc = findInIndex(embeddedIdxBytes, embeddedIdxCount, name);
 
-        // 1a. Try Local Semantic .llpack (App-private offline_packs/ or public Download/LinkLikeOffline/)
+        // 1a. Try Local Semantic .llpack (complete file OR active downloading .part read-through)
         if (("auto".equals(mode) || "llpack".equals(mode)) && semLoc != null) {
             PackMeta pm = getSemanticPack((int) semLoc[0]);
             File localPack = findLocalSemanticPack(pm);
+            if (localPack == null && packDownloader != null && pm != null) {
+                localPack = packDownloader.getReadablePartFile(pm.id, semLoc[1] + semLoc[2]);
+            }
             if (localPack != null) {
                 serveFromRandomAccess(localPack, semLoc[1], semLoc[2], rangeHeader, headOnly, keepAlive, out);
                 return 1;
@@ -790,6 +828,7 @@ public final class AssetRouteHandler {
         if (("auto".equals(mode) || "remote".equals(mode)) && config.remoteAutoDownload && semLoc != null) {
             PackMeta pm = getSemanticPack((int) semLoc[0]);
             if (pm != null) {
+                if (!headOnly) recordRemoteBurst(pm);
                 int res = serveFromRemoteRange(pm, semLoc[1], semLoc[2], rangeHeader, headOnly, keepAlive, out);
                 if (res > 0) return res;
             }

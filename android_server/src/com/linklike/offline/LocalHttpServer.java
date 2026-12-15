@@ -465,6 +465,7 @@ public final class LocalHttpServer {
             config.titleShowRefundInfo = f.containsKey("titleShowRefundInfo");
             config.titleShowLegacyOnlineButtons = f.containsKey("titleShowLegacyOnlineButtons");
             config.remoteAutoDownload = f.containsKey("remoteAutoDownload");
+            config.autoPromotePacks = f.containsKey("autoPromotePacks");
 
             if (f.containsKey("unlockAll")) config.unlockAll = parseBool(f.get("unlockAll"));
             if (f.containsKey("gachaAllBanners") && !f.containsKey("gachaFilter")) {
@@ -498,6 +499,7 @@ public final class LocalHttpServer {
             if (f.containsKey("titleShowRefundInfo")) config.titleShowRefundInfo = parseBool(f.get("titleShowRefundInfo"));
             if (f.containsKey("titleShowLegacyOnlineButtons")) config.titleShowLegacyOnlineButtons = parseBool(f.get("titleShowLegacyOnlineButtons"));
             if (f.containsKey("remoteAutoDownload")) config.remoteAutoDownload = parseBool(f.get("remoteAutoDownload"));
+            if (f.containsKey("autoPromotePacks")) config.autoPromotePacks = parseBool(f.get("autoPromotePacks"));
         }
 
         if (config.unlockAll != prevUnlock || config.maxAllLevels != prevMaxLvl) {
@@ -707,6 +709,7 @@ public final class LocalHttpServer {
 
         sb.append("<div class=card><h3><span>資源路由設定</span></h3>")
           .append(toggleRow("remoteAutoDownload", "啟用雲端按需自動下載（免預載直接邊玩邊載）", config.remoteAutoDownload))
+          .append(toggleRow("autoPromotePacks", "連續小檔請求自動高速預載該語意包（大幅加速貼紙／劇情／首啟）", config.autoPromotePacks))
           .append("<label class=fl>遠端資源鏡像清單（每行一個網址，依序自動備援）</label><textarea name=remoteMirrors rows=2>")
           .append(escapeHtml(config.remoteMirrors)).append("</textarea>")
           .append("<label class=fl>資源模式</label><select name=assetMode>")

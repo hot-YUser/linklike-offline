@@ -701,8 +701,7 @@ static void* hook_Gacha_CreateAssetBundleList(void* self, void* gacha_info, void
         bool drop = false;
         if (s) {
             std::string u8 = il2cpp_str_to_utf8(s);
-            if (u8.rfind("picture_gacha_top_", 0) == 0 && u8.size() > 4 &&
-                u8.compare(u8.size() - 4, 4, ".usm") == 0) {
+            if (u8.size() > 4 && u8.compare(u8.size() - 4, 4, ".usm") == 0) {
                 drop = true;
                 skipped++;
             }

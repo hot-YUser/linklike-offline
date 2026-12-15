@@ -133,6 +133,7 @@ public final class OfflineApplication extends Application {
         SaveStore store = new SaveStore(this, masterRo);
         AssetRouteHandler assetHandler = new AssetRouteHandler(this, config, extFiles);
         PackDownloadManager packDownloader = new PackDownloadManager(assetHandler);
+        assetHandler.setPackDownloader(packDownloader);
         M1ApiHandler apiHandler = new M1ApiHandler(store, config);
 
         serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, packDownloader, apiHandler);

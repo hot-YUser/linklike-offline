@@ -37,6 +37,7 @@ public final class ConfigStore {
     public volatile String llpackDir = "/sdcard/Download/LinkLikeOffline";
     public volatile String rawDir = "/sdcard/Download/LinkLikeOffline/D";
     public volatile boolean remoteAutoDownload = true;
+    public volatile boolean autoPromotePacks = true;
     public volatile String remoteMirrors = DEFAULT_REMOTE_MIRROR;
 
     // Gameplay & archival mode
@@ -161,6 +162,7 @@ public final class ConfigStore {
                 llpackDir = o.optString("llpackDir", "/sdcard/Download/LinkLikeOffline");
                 rawDir = o.optString("rawDir", "/sdcard/Download/LinkLikeOffline/D");
                 remoteAutoDownload = o.optBoolean("remoteAutoDownload", true);
+                autoPromotePacks = o.optBoolean("autoPromotePacks", true);
                 remoteMirrors = o.optString("remoteMirrors", DEFAULT_REMOTE_MIRROR);
                 if (ver < 3) {
                     if (remoteMirrors == null || remoteMirrors.trim().isEmpty()) {
@@ -221,6 +223,7 @@ public final class ConfigStore {
             o.put("llpackDir", llpackDir);
             o.put("rawDir", rawDir);
             o.put("remoteAutoDownload", remoteAutoDownload);
+            o.put("autoPromotePacks", autoPromotePacks);
             o.put("remoteMirrors", remoteMirrors);
             o.put("unlockAll", unlockAll);
             o.put("maxAllLevels", maxAllLevels);
