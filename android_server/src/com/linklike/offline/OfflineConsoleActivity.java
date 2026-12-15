@@ -45,6 +45,20 @@ public final class OfflineConsoleActivity extends Activity {
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
+    private Button backBtn;
+    private TextView titleView;
+    private Button reloadBtn;
+
+    private String tr(String key, Object... args) {
+        I18nManager i18n = OfflineApplication.getI18n();
+        return i18n != null ? i18n.t(key, args) : key;
+    }
+
+    private void applyToolbarLabels() {
+        if (backBtn != null) backBtn.setText(tr("act.back_to_game"));
+        if (titleView != null) titleView.setText(tr("act.title"));
+        if (reloadBtn != null) reloadBtn.setText(tr("act.reload"));
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,25 +82,25 @@ public final class OfflineConsoleActivity extends Activity {
         bar.setPadding(dp(12), dp(10), dp(12), dp(10));
         bar.setElevation(dp(2));
 
-        Button backBtn = makeBarButton("← 返回遊戲", "#2563EB", "#FFFFFF");
+        backBtn = makeBarButton(tr("act.back_to_game"), "#2563EB", "#FFFFFF");
         backBtn.setOnClickListener(v -> finish());
 
-        TextView title = new TextView(this);
-        title.setText("リンクラ v6.5 離線控制台");
-        title.setTextColor(Color.parseColor("#1E293B"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
+        titleView = new TextView(this);
+        titleView.setText(tr("act.title"));
+        titleView.setTextColor(Color.parseColor("#1E293B"));
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
         titleLp.setMargins(dp(8), 0, dp(8), 0);
 
-        Button reloadBtn = makeBarButton("重整", "#E2E8F0", "#1E293B");
+        reloadBtn = makeBarButton(tr("act.reload"), "#E2E8F0", "#1E293B");
         reloadBtn.setOnClickListener(v -> {
             if (webView != null) webView.reload();
         });
 
         bar.addView(backBtn);
-        bar.addView(title, titleLp);
+        bar.addView(titleView, titleLp);
         bar.addView(reloadBtn);
 
         View divider = new View(this);
@@ -108,6 +122,11 @@ public final class OfflineConsoleActivity extends Activity {
             }
 
             @JavascriptInterface
+            public void refreshToolbar() {
+                runOnUiThread(() -> applyToolbarLabels());
+            }
+
+            @JavascriptInterface
             public boolean hasAllFilesAccess() {
                 return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
             }
@@ -121,13 +140,13 @@ public final class OfflineConsoleActivity extends Activity {
                                 Uri.parse("package:" + getPackageName()));
                             startActivity(i);
                         } else {
-                            Toast.makeText(OfflineConsoleActivity.this, "此 Android 版本無須額外開啟全部檔案權限", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(OfflineConsoleActivity.this, tr("act.perm_not_needed"), Toast.LENGTH_SHORT).show();
                         }
                     } catch (Exception e) {
                         try {
                             startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
                         } catch (Exception ignored) {
-                            Toast.makeText(OfflineConsoleActivity.this, "請於系統設定手動開啟所有檔案存取權限", Toast.LENGTH_LONG).show();
+                            Toast.makeText(OfflineConsoleActivity.this, tr("act.perm_manual"), Toast.LENGTH_LONG).show();
                         }
                     }
                 });
@@ -144,7 +163,7 @@ public final class OfflineConsoleActivity extends Activity {
                     Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
                     intent.setType("*/*");
-                    startActivityForResult(Intent.createChooser(intent, "選擇備份存檔 (.db)"), REQ_FILE_PICK);
+                    startActivityForResult(Intent.createChooser(intent, tr("act.chooser_save_db")), REQ_FILE_PICK);
                     return true;
                 } catch (Exception e) {
                     filePathCallback = null;
@@ -208,10 +227,10 @@ public final class OfflineConsoleActivity extends Activity {
                     int r;
                     while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
                 }
-                final String msg = "已匯出存檔：" + outFile.getAbsolutePath();
+                final String msg = tr("act.export_ok", outFile.getAbsolutePath());
                 runOnUiThread(() -> Toast.makeText(OfflineConsoleActivity.this, msg, Toast.LENGTH_LONG).show());
             } catch (Exception e) {
-                final String err = "匯出失敗：" + e.getMessage();
+                final String err = tr("act.export_failed", e.getMessage());
                 runOnUiThread(() -> Toast.makeText(OfflineConsoleActivity.this, err, Toast.LENGTH_LONG).show());
             }
         }).start();

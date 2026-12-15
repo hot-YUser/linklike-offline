@@ -45,13 +45,15 @@ public final class LocalHttpServer {
     private final AssetRouteHandler assets;
     private final PackDownloadManager packDownloader;
     private final M1ApiHandler api;
+    private final I18nManager i18n;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Deque<String> recentLogs = new ArrayDeque<>();
     private volatile boolean running;
     private ServerSocket serverSocket;
 
     public LocalHttpServer(Context ctx, int port, ConfigStore config, SaveStore store,
-                           AssetRouteHandler assets, PackDownloadManager packDownloader, M1ApiHandler api) {
+                           AssetRouteHandler assets, PackDownloadManager packDownloader, M1ApiHandler api,
+                           I18nManager i18n) {
         this.ctx = ctx;
         this.port = port;
         this.config = config;
@@ -59,6 +61,11 @@ public final class LocalHttpServer {
         this.assets = assets;
         this.packDownloader = packDownloader;
         this.api = api;
+        this.i18n = i18n;
+    }
+
+    private String tr(String key, Object... args) {
+        return i18n != null ? i18n.t(key, args) : key;
     }
 
     public synchronized void start() {
@@ -184,11 +191,64 @@ public final class LocalHttpServer {
 
                 // Route 3: Local management UI & debug endpoints
                 if (path.equals("/ui") || path.equals("/")) {
-                    boolean savedBanner = query.contains("saved=1");
-                    boolean welcomeMode = query.contains("welcome=1");
-                    String importState = query.contains("import=ok") ? "ok" : (query.contains("import=fail") ? "fail" : "");
+                    Map<String, String> qp = parseForm(query);
                     writeResponse(out, 200, "text/html; charset=utf-8",
-                        renderUiHtml(savedBanner, importState, welcomeMode).getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                        renderUiHtml(qp).getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/i18n_set") && "POST".equalsIgnoreCase(method)) {
+                    Map<String, String> f = parseForm(query + "&" + new String(bodyBytes, StandardCharsets.UTF_8));
+                    String lang = f.getOrDefault("lang", "auto");
+                    config.language = lang;
+                    config.save();
+                    if (i18n != null) i18n.syncToNative();
+                    String eff = i18n != null ? i18n.getEffectiveLang() : lang;
+                    addLog("Language set to " + lang + " (effective=" + eff + ")");
+                    if ("1".equals(f.get("json"))) {
+                        JSONObject ro = new JSONObject();
+                        ro.put("ok", true);
+                        ro.put("language", config.language);
+                        ro.put("effective_language", eff);
+                        writeResponse(out, 200, "application/json; charset=utf-8", ro.toString().getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    } else {
+                        writeResponse(out, 302, "text/plain", "OK".getBytes(StandardCharsets.UTF_8), mapOf("Location", "/ui?langsaved=1"), keepAlive);
+                    }
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/i18n_reload") && "POST".equalsIgnoreCase(method)) {
+                    Map<String, String> f = parseForm(query + "&" + new String(bodyBytes, StandardCharsets.UTF_8));
+                    if (i18n != null) i18n.syncToNative();
+                    String eff = i18n != null ? i18n.getEffectiveLang() : config.language;
+                    int extCnt = i18n != null ? i18n.getLastExternalOverrides() : 0;
+                    addLog("Reloaded i18n (effective=" + eff + ", extOverrides=" + extCnt + ")");
+                    if ("1".equals(f.get("json"))) {
+                        JSONObject ro = new JSONObject();
+                        ro.put("ok", true);
+                        ro.put("effective_language", eff);
+                        ro.put("external_overrides", extCnt);
+                        writeResponse(out, 200, "application/json; charset=utf-8", ro.toString().getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    } else {
+                        writeResponse(out, 302, "text/plain", "OK".getBytes(StandardCharsets.UTF_8), mapOf("Location", "/ui?reloaded=1"), keepAlive);
+                    }
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/i18n_export_missing") && "POST".equalsIgnoreCase(method)) {
+                    Map<String, String> f = parseForm(query + "&" + new String(bodyBytes, StandardCharsets.UTF_8));
+                    String[] expRes = i18n != null ? i18n.exportMissingToFile() : new String[]{"0", ""};
+                    addLog("Exported " + expRes[0] + " missing strings -> " + expRes[1]);
+                    if ("1".equals(f.get("json"))) {
+                        JSONObject ro = new JSONObject();
+                        ro.put("ok", true);
+                        ro.put("count", Integer.parseInt(expRes[0]));
+                        ro.put("path", expRes[1]);
+                        writeResponse(out, 200, "application/json; charset=utf-8", ro.toString().getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    } else {
+                        String loc = "/ui?exported=" + expRes[0] + "&export_path=" + java.net.URLEncoder.encode(expRes[1], "UTF-8");
+                        writeResponse(out, 302, "text/plain", "OK".getBytes(StandardCharsets.UTF_8), mapOf("Location", loc), keepAlive);
+                    }
                     if (!keepAlive) return;
                     continue;
                 }
@@ -309,7 +369,9 @@ public final class LocalHttpServer {
 
                 // Route 4: Offline web fallback
                 if (path.startsWith("/web")) {
-                    String html = "<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;padding:24px;background:#f4f6fa;color:#1e293b'><h3>リンクラ v6.5 離線版</h3><p>本端點為離線存根 (" + escapeHtml(path) + ")</p><p><a href='/ui'>開啟離線控制台</a></p></body>";
+                    String html = "<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;padding:24px;background:#f4f6fa;color:#1e293b'><h3>"
+                        + escapeHtml(tr("web.title")) + "</h3><p>" + escapeHtml(tr("web.stub_desc", path))
+                        + "</p><p><a href='/ui'>" + escapeHtml(tr("web.open_console")) + "</a></p></body>";
                     writeResponse(out, 200, "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8), null, keepAlive);
                     if (!keepAlive) return;
                     continue;
@@ -331,6 +393,9 @@ public final class LocalHttpServer {
         h.put("app_version", config.appVersion);
         h.put("package_id", config.packageId);
         h.put("port", port);
+        h.put("language", config.language);
+        h.put("effective_language", i18n != null ? i18n.getEffectiveLang() : config.language);
+        h.put("translator_collect_missing", config.translatorCollectMissing);
         h.put("hooks_active", NativeBridge.isHooked());
         h.put("asset_mode", config.assetMode);
         h.put("asset_status", assets.getStatusSummary());
@@ -448,7 +513,11 @@ public final class LocalHttpServer {
 
         boolean prevUnlock = config.unlockAll;
         boolean prevMaxLvl = config.maxAllLevels;
+        String prevLang = config.language;
+        boolean prevCollect = config.translatorCollectMissing;
+        if (f.containsKey("language")) config.language = f.get("language");
         if ("v65_all".equals(section)) {
+            config.translatorCollectMissing = f.containsKey("translatorCollectMissing");
             // Checkbox form submission: present => true, omitted => false
             config.headerShowChapterRank = f.containsKey("headerShowChapterRank");
             config.headerShowBgmPlayer = f.containsKey("headerShowBgmPlayer");
@@ -507,12 +576,16 @@ public final class LocalHttpServer {
             if (f.containsKey("titleShowLegacyOnlineButtons")) config.titleShowLegacyOnlineButtons = parseBool(f.get("titleShowLegacyOnlineButtons"));
             if (f.containsKey("remoteAutoDownload")) config.remoteAutoDownload = parseBool(f.get("remoteAutoDownload"));
             if (f.containsKey("autoPromotePacks")) config.autoPromotePacks = parseBool(f.get("autoPromotePacks"));
+            if (f.containsKey("translatorCollectMissing")) config.translatorCollectMissing = parseBool(f.get("translatorCollectMissing"));
         }
 
         if (config.unlockAll != prevUnlock || config.maxAllLevels != prevMaxLvl) {
             api.invalidateCardCache();
         }
         config.save();
+        if (!prevLang.equals(config.language) || prevCollect != config.translatorCollectMissing) {
+            if (i18n != null) i18n.syncToNative();
+        }
         assets.clearRedirectCache();
         assets.reloadPackIndex();
         addLog("Saved v6.5 config & synced native hooks");
@@ -590,13 +663,57 @@ public final class LocalHttpServer {
         return count;
     }
 
-    private String renderUiHtml(boolean savedBanner, String importState, boolean welcomeMode) {
+    private String renderLangBarHtml() {
+        String cur = config.language == null ? "auto" : config.language;
+        String[][] langs = {
+            {"auto", tr("i18n.lang_auto")},
+            {"ja", tr("i18n.lang_ja")},
+            {"en", tr("i18n.lang_en")},
+            {"zh-CN", tr("i18n.lang_zh_cn")},
+            {"zh-TW", tr("i18n.lang_zh_tw")},
+        };
+        StringBuilder lb = new StringBuilder();
+        lb.append("<div class=langbar>");
+        for (String[] pair : langs) {
+            boolean act = pair[0].equalsIgnoreCase(cur);
+            lb.append("<button type=button class='langpill").append(act ? " active" : "")
+              .append("' onclick=\"setLang('").append(pair[0]).append("')\">")
+              .append(escapeHtml(pair[1])).append("</button>");
+        }
+        lb.append("</div>");
+        return lb.toString();
+    }
+
+    private String renderI18nStatsLine() {
+        String eff = i18n != null ? i18n.getEffectiveLang() : "ja";
+        int exact = 0, pat = 0;
+        long hits = 0;
+        try {
+            JSONObject s = new JSONObject(NativeBridge.getI18nStatsJson());
+            exact = s.optInt("exact_count", 0);
+            pat = s.optInt("pattern_count", 0);
+            hits = s.optLong("hits", 0);
+        } catch (Exception ignored) {}
+        return tr("i18n.stats_fmt", i18n != null ? i18n.getLangDisplayName(eff) : eff, exact, pat, hits);
+    }
+
+    private String renderUiHtml(Map<String, String> qp) {
+        boolean savedBanner = "1".equals(qp.get("saved"));
+        boolean langSaved = "1".equals(qp.get("langsaved"));
+        boolean reloaded = "1".equals(qp.get("reloaded"));
+        boolean welcomeMode = "1".equals(qp.get("welcome"));
+        String importState = qp.getOrDefault("import", "");
+        String exportedCnt = qp.get("exported");
+        String exportPath = qp.getOrDefault("export_path", "");
+
         boolean hookOk = NativeBridge.isHooked();
-        String assetSum = assets.getStatusSummary();
-        boolean packOk = assetSum.startsWith("llpack active") || assetSum.contains("雲端邊玩邊載") || assetSum.startsWith("LAN active");
-        StringBuilder sb = new StringBuilder(14336);
+        boolean packOk = assets.countInstalledSemanticPacks() > 0 || config.remoteAutoDownload || "lan".equalsIgnoreCase(config.assetMode);
+        String effLang = i18n != null ? i18n.getEffectiveLang() : "en";
+        String clientTJson = i18n != null ? i18n.getClientJsStrings().toString() : "{}";
+
+        StringBuilder sb = new StringBuilder(16384);
         sb.append("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>")
-          .append("<title>リンクラ v6.5 離線控制台</title>")
+          .append("<title>").append(escapeHtml(tr("page.title"))).append("</title>")
           .append("<style>")
           .append("*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;background:#f4f6fa;color:#1e293b;max-width:760px;margin:0 auto;padding:14px 14px 40px}")
           .append(".banner{padding:10px 14px;border-radius:8px;margin-bottom:12px;font-weight:600;font-size:14px}")
@@ -604,6 +721,9 @@ public final class LocalHttpServer {
           .append(".b-err{background:#fee2e2;color:#991b1b;border:1px solid #fecaca}")
           .append(".card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px}")
           .append(".card-welcome{background:#f0f7ff;border:1.5px solid #93c5fd}")
+          .append(".langbar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}")
+          .append(".langpill{padding:5px 11px;border:1px solid #cbd5e1;border-radius:99px;background:#fff;color:#334155;font-size:12px;font-weight:600;cursor:pointer}")
+          .append(".langpill.active{background:#2563eb;border-color:#2563eb;color:#fff}")
           .append("h3{margin:0 0 12px;font-size:15px;color:#0f172a;display:flex;align-items:center;justify-content:space-between;gap:8px}")
           .append(".pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:700}")
           .append(".p-green{background:#dcfce7;color:#15803d}.p-amber{background:#fef3c7;color:#b45309}.p-red{background:#fee2e2;color:#b91c1c}.p-slate{background:#e2e8f0;color:#475569}.p-blue{background:#dbeafe;color:#1d4ed8}")
@@ -636,179 +756,209 @@ public final class LocalHttpServer {
           .append("pre{background:#1e293b;color:#e2e8f0;padding:10px;border-radius:8px;overflow:auto;max-height:240px;font-size:11px;margin:8px 0 0}")
           .append("</style></head><body>");
 
-        if (savedBanner) sb.append("<div class='banner b-ok'>設定已儲存並即時同步至遊戲核心</div>");
-        if ("ok".equals(importState)) sb.append("<div class='banner b-ok'>存檔已還原，建議重新啟動遊戲套用完整資料</div>");
-        if ("fail".equals(importState)) sb.append("<div class='banner b-err'>存檔匯入失敗（無效 SQLite 檔案）</div>");
+        if (savedBanner) sb.append("<div class='banner b-ok'>").append(escapeHtml(tr("banner.saved"))).append("</div>");
+        if (langSaved) sb.append("<div class='banner b-ok'>").append(escapeHtml(tr("banner.lang_saved", i18n != null ? i18n.getLangDisplayName(effLang) : effLang))).append("</div>");
+        if (reloaded) sb.append("<div class='banner b-ok'>").append(escapeHtml(tr("banner.i18n_reloaded", effLang, i18n != null ? i18n.getLastExternalOverrides() : 0))).append("</div>");
+        if (exportedCnt != null) sb.append("<div class='banner b-ok'>").append(escapeHtml(tr("banner.i18n_exported", exportedCnt, exportPath))).append("</div>");
+        if ("ok".equals(importState)) sb.append("<div class='banner b-ok'>").append(escapeHtml(tr("banner.import_ok"))).append("</div>");
+        if ("fail".equals(importState)) sb.append("<div class='banner b-err'>").append(escapeHtml(tr("banner.import_fail"))).append("</div>");
+
+        sb.append(renderLangBarHtml());
 
         if (welcomeMode) {
-            sb.append("<div class='card card-welcome' id=welcomeCard><h3><span>歡迎使用 リンクラ v")
-              .append(escapeHtml(config.appVersion))
-              .append(" 離線控制台</span><span class='pill p-blue'>首次啟動導覽</span></h3>")
-              .append("<div class=meta style='color:#1e293b'>這是遊戲內建的<b>離線控制台</b>，日後隨時可從「標題畫面右上選單」、「漢堡排 → メニュー」或「頂欄 <code>OFF-LINE</code> 圖標」再次開啟。<br>")
-              .append("目前裝置尚未下載離線資源包。雖然支援直接進遊戲邊玩邊載，但初次載入貼紙、劇情與轉蛋會明顯卡頓；建議現在先透過 <b>")
-              .append(config.downloadConcurrency)
-              .append(" 連線高速分塊引擎</b> 預載資源包（支援背景下載與斷點續傳）：</div>")
+            sb.append("<div class='card card-welcome' id=welcomeCard><h3><span>")
+              .append(escapeHtml(tr("welcome.title", config.appVersion)))
+              .append("</span><span class='pill p-blue'>").append(escapeHtml(tr("welcome.badge"))).append("</span></h3>")
+              .append("<div class=meta style='color:#1e293b'>").append(tr("welcome.body", config.downloadConcurrency)).append("</div>")
               .append("<div class=btnrow>")
-              .append("<button type=button class='btn-ok' id=wBtnCore onclick=\"startWelcomeDl('core_rec')\">推薦：高速下載核心精選 (5.63 GB)</button>")
-              .append("<button type=button id=wBtnAll onclick=\"startWelcomeDl('all')\">完整離線：下載全部 30 包 (30.52 GB)</button>")
-              .append("<button type=button class='btn-ghost' onclick='closeConsole()'>暫不下載，先直接進遊戲</button>")
+              .append("<button type=button class='btn-ok' id=wBtnCore onclick=\"startWelcomeDl('core_rec')\">").append(escapeHtml(tr("welcome.btn_core_static"))).append("</button>")
+              .append("<button type=button id=wBtnAll onclick=\"startWelcomeDl('all')\">").append(escapeHtml(tr("welcome.btn_all_static"))).append("</button>")
+              .append("<button type=button class='btn-ghost' onclick='closeConsole()'>").append(escapeHtml(tr("welcome.btn_skip"))).append("</button>")
               .append("</div></div>");
         }
 
         // 1. System Status Card
-        sb.append("<div class=card><h3><span>リンクラ v").append(escapeHtml(config.appVersion))
-          .append(" 終極離線版</span><span class='pill ").append(hookOk ? "p-green" : "p-red").append("'>")
-          .append(hookOk ? "Hook 已就緒" : "Hook 未啟用").append("</span></h3>")
-          .append("<div class=meta>套件：<code>").append(escapeHtml(config.packageId)).append("</code> · 連接埠：<code>:")
-          .append(port).append("</code><br>資源包：<span class='pill ").append(packOk ? "p-green" : "p-amber").append("'>")
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.system", config.appVersion)))
+          .append("</span><span class='pill ").append(hookOk ? "p-green" : "p-red").append("'>")
+          .append(escapeHtml(hookOk ? tr("pill.hook_ready") : tr("pill.hook_off"))).append("</span></h3>")
+          .append("<div class=meta>").append(tr("status.line_pkg_port", escapeHtml(config.packageId), port))
+          .append("<br>").append(escapeHtml(tr("status.line_assets"))).append("<span class='pill ").append(packOk ? "p-green" : "p-amber").append("'>")
           .append(escapeHtml(assets.getStatusSummary())).append("</span></div>")
           .append("<div class=grid>")
-          .append("<div class=stat><span>活動紀錄</span><b>").append(store.countSaveTable("adv_watched")).append("</b></div>")
-          .append("<div class=stat><span>音遊成績</span><b>").append(store.countSaveTable("rhythm_scores")).append("</b></div>")
-          .append("<div class=stat><span>轉蛋紀錄</span><b>").append(store.countSaveTable("gacha_history")).append("</b></div>")
-          .append("<div class=stat><span>舞台過關</span><b>").append(store.countSaveTable("quest_clears")).append("</b></div>")
+          .append("<div class=stat><span>").append(escapeHtml(tr("stat.adv"))).append("</span><b>").append(store.countSaveTable("adv_watched")).append("</b></div>")
+          .append("<div class=stat><span>").append(escapeHtml(tr("stat.rhythm"))).append("</span><b>").append(store.countSaveTable("rhythm_scores")).append("</b></div>")
+          .append("<div class=stat><span>").append(escapeHtml(tr("stat.gacha"))).append("</span><b>").append(store.countSaveTable("gacha_history")).append("</b></div>")
+          .append("<div class=stat><span>").append(escapeHtml(tr("stat.quest"))).append("</span><b>").append(store.countSaveTable("quest_clears")).append("</b></div>")
           .append("</div></div>");
 
-        // 1b. Semantic Pack Manager Card (Multi-connection Gigabit resumable download + exact batch progress)
-        sb.append("<div class=card id=packMgrCard><h3><span>語意資源包與離線下載</span><span class='pill p-slate' id=pmBadge>載入中</span></h3>")
-          .append("<div class=meta id=pmSummary>預設透過遠端鏡像按需邊玩邊載並自動快取，也可依分類多連線高速預載至本機。</div>")
+        // 1b. Semantic Pack Manager Card
+        sb.append("<div class=card id=packMgrCard><h3><span>").append(escapeHtml(tr("card.packs")))
+          .append("</span><span class='pill p-slate' id=pmBadge>...</span></h3>")
+          .append("<div class=meta id=pmSummary>").append(escapeHtml(tr("pack.summary_default"))).append("</div>")
           .append("<div id=pmActive style='display:none;margin-top:10px;padding:12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px'>")
           .append("<div style='display:flex;justify-content:space-between;align-items:baseline;font-size:13px;font-weight:700'><span id=pmActTitle></span><span id=pmActPct style='color:#1d4ed8;font-size:15px'></span></div>")
           .append("<div class=pbar><div class=pbar-in id=pmActBar></div></div>")
           .append("<div id=pmActMeta style='font-size:12px;color:#334155;line-height:1.6'></div>")
           .append("<div id=pmActList class=actsub style='display:none'></div>")
           .append("<div class=btnrow style='margin-top:10px'>")
-          .append("<button type=button class='btn-sm btn-danger' onclick='cancelPackDl()'>暫停下載</button>")
-          .append("<button type=button class='btn-sm btn-ghost' id=bgPlayBtn style='display:none' onclick='closeConsole()'>背景下載並返回遊戲</button>")
+          .append("<button type=button class='btn-sm btn-danger' onclick='cancelPackDl()'>").append(escapeHtml(tr("btn.cancel_dl"))).append("</button>")
+          .append("<button type=button class='btn-sm btn-ghost' id=bgPlayBtn style='display:none' onclick='closeConsole()'>").append(escapeHtml(tr("btn.play_bg_dl"))).append("</button>")
           .append("</div></div>")
           .append("<div id=pmErr class='banner b-err' style='display:none;margin-top:10px;margin-bottom:0'></div>")
           .append("<div class=btnrow>")
-          .append("<button type=button class='btn-sm btn-ok' id=btnCoreRec onclick=\"dlGroup('core_rec')\">下載核心精選</button>")
-          .append("<button type=button class='btn-sm' id=btnAllPacks onclick=\"dlGroup('all')\">下載全部 30 包 (30.52 GB)</button>")
-          .append("<button type=button class='btn-sm btn-ghost' id=permBtn style='display:none' onclick='openPerm()'>開啟共用目錄權限</button>")
+          .append("<button type=button class='btn-sm btn-ok' id=btnCoreRec onclick=\"dlGroup('core_rec')\">").append(escapeHtml(tr("btn.dl_core_static"))).append("</button>")
+          .append("<button type=button class='btn-sm' id=btnAllPacks onclick=\"dlGroup('all')\">").append(escapeHtml(tr("btn.dl_all_static"))).append("</button>")
+          .append("<button type=button class='btn-sm btn-ghost' id=permBtn style='display:none' onclick='openPerm()'>").append(escapeHtml(tr("btn.grant_perm"))).append("</button>")
           .append("</div><div id=pmGroups></div></div>");
 
         // 2. Main Unified Switch Form
         sb.append("<form method=POST action='/_offline/config'><input type=hidden name=form_section value=v65_all>");
 
-        sb.append("<div class=card><h3><span>頂欄 Header 融合配置</span><span class='pill p-green'>即時生效</span></h3>")
-          .append(toggleRow("headerShowChapterRank", "Chapter RANK 按鈕", config.headerShowChapterRank))
-          .append(toggleRow("headerShowBgmPlayer", "BGM Selector 按鈕", config.headerShowBgmPlayer))
-          .append(toggleRow("headerShowHelp", "クイックマニュアル（? 按鈕）", config.headerShowHelp))
-          .append(toggleRow("headerShowOfflineBadge", "右上角 OFF-LINE 圖標", config.headerShowOfflineBadge))
-          .append(toggleRow("headerOfflineBadgeOpensConsole", "點擊 OFF-LINE 圖標開啟本控制台", config.headerOfflineBadgeOpensConsole))
-          .append(toggleRow("headerShowJewel", "顯示 v5 SIsCa 道具餘額", config.headerShowJewel))
+        // 2a. Language & Community Translation Preview Card
+        String extDirShow = i18n != null ? i18n.getExternalLocaleDirDisplay(effLang) : "/sdcard/Download/LinkLikeOffline/locales/";
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.i18n")))
+          .append("</span><span class='pill p-green'>").append(escapeHtml(tr("badge.instant"))).append("</span></h3>")
+          .append("<div class=meta>").append(escapeHtml(renderRenderStatsSafe()))
+          .append("<br>").append(escapeHtml(tr("i18n.ext_dir"))).append(": <code>").append(escapeHtml(extDirShow)).append("</code></div>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.language"))).append("</label><select name=language>")
+          .append(opt("auto", escapeHtml(tr("i18n.lang_auto")), config.language))
+          .append(opt("ja", escapeHtml(tr("i18n.lang_ja")), config.language))
+          .append(opt("en", escapeHtml(tr("i18n.lang_en")), config.language))
+          .append(opt("zh-CN", escapeHtml(tr("i18n.lang_zh_cn")), config.language))
+          .append(opt("zh-TW", escapeHtml(tr("i18n.lang_zh_tw")), config.language))
+          .append("</select>")
+          .append(toggleRow("translatorCollectMissing", escapeHtml(tr("field.i18n_collect")), config.translatorCollectMissing))
+          .append("<div class=btnrow>")
+          .append("<button type=button class='btn-sm btn-ok' onclick='reloadI18n()'>").append(escapeHtml(tr("btn.reload_i18n"))).append("</button>")
+          .append("<button type=button class='btn-sm btn-ghost' onclick='exportMissing()'>").append(escapeHtml(tr("btn.export_missing"))).append("</button>")
+          .append("</div></div>");
+
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.header")))
+          .append("</span><span class='pill p-green'>").append(escapeHtml(tr("badge.instant"))).append("</span></h3>")
+          .append(toggleRow("headerShowChapterRank", escapeHtml(tr("field.hdr_chapter")), config.headerShowChapterRank))
+          .append(toggleRow("headerShowBgmPlayer", escapeHtml(tr("field.hdr_bgm")), config.headerShowBgmPlayer))
+          .append(toggleRow("headerShowHelp", escapeHtml(tr("field.hdr_help")), config.headerShowHelp))
+          .append(toggleRow("headerShowOfflineBadge", escapeHtml(tr("field.hdr_offline")), config.headerShowOfflineBadge))
+          .append(toggleRow("headerOfflineBadgeOpensConsole", escapeHtml(tr("field.hdr_offline_con")), config.headerOfflineBadgeOpensConsole))
+          .append(toggleRow("headerShowJewel", escapeHtml(tr("field.hdr_jewel")), config.headerShowJewel))
           .append("</div>");
 
-        sb.append("<div class=card><h3><span>日期與時鐘模式</span><span class='pill p-green'>即時生效</span></h3>")
-          .append("<label class=fl>遊戲內日期時間來源</label><select name=timeMode id=timeMode onchange='toggleCustomTime()'>")
-          .append(opt("fixed", "固定關服紀念日（2026/06/30 10:00，預設）", config.timeMode))
-          .append(opt("realtime", "跟隨裝置即時日期時間（原版 v6）", config.timeMode))
-          .append(opt("custom", "自訂任意日期時間", config.timeMode))
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.clock")))
+          .append("</span><span class='pill p-green'>").append(escapeHtml(tr("badge.instant"))).append("</span></h3>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.time_mode"))).append("</label><select name=timeMode id=timeMode onchange='toggleCustomTime()'>")
+          .append(opt("fixed", escapeHtml(tr("opt.time_fixed")), config.timeMode))
+          .append(opt("realtime", escapeHtml(tr("opt.time_realtime")), config.timeMode))
+          .append(opt("custom", escapeHtml(tr("opt.time_custom")), config.timeMode))
           .append("</select>")
           .append("<div id=customTimeWrap style='").append("custom".equalsIgnoreCase(config.timeMode) ? "" : "display:none").append("'>")
-          .append("<label class=fl>自訂日期時間（本地時區）</label><input type=datetime-local name=customDateTime value='")
+          .append("<label class=fl>").append(escapeHtml(tr("field.custom_dt"))).append("</label><input type=datetime-local name=customDateTime value='")
           .append(escapeHtml(config.customDateTime)).append("'></div></div>");
 
-        sb.append("<div class=card><h3><span>轉蛋卡池管理（全 215 歷史卡池）</span><span class='pill p-green'>9999 年永不過期</span></h3>")
-          .append("<label class=fl>卡池分類篩選</label><select name=gachaFilter>")
-          .append(opt("all", "全部 215 個歷史卡池（預設）", config.gachaFilter))
-          .append(opt("latest20", "精選最新 20 池", config.gachaFilter))
-          .append(opt("105", "105 期卡池（2025–2026，95 池）", config.gachaFilter))
-          .append(opt("104", "104 期卡池（2024–2025，68 池）", config.gachaFilter))
-          .append(opt("103", "103 期卡池（2023–2024，45 池）", config.gachaFilter))
-          .append(opt("birthday", "全成員生日限定（26 池）", config.gachaFilter))
-          .append(opt("special", "PARTY!／LEGENDARY／週年紀念（18 池）", config.gachaFilter))
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.gacha")))
+          .append("</span><span class='pill p-green'>").append(escapeHtml(tr("card.gacha_badge"))).append("</span></h3>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.gacha_filter"))).append("</label><select name=gachaFilter>")
+          .append(opt("all", escapeHtml(tr("opt.gf_all")), config.gachaFilter))
+          .append(opt("latest20", escapeHtml(tr("opt.gf_latest20")), config.gachaFilter))
+          .append(opt("105", escapeHtml(tr("opt.gf_105")), config.gachaFilter))
+          .append(opt("104", escapeHtml(tr("opt.gf_104")), config.gachaFilter))
+          .append(opt("103", escapeHtml(tr("opt.gf_103")), config.gachaFilter))
+          .append(opt("birthday", escapeHtml(tr("opt.gf_bday")), config.gachaFilter))
+          .append(opt("special", escapeHtml(tr("opt.gf_special")), config.gachaFilter))
           .append("</select>")
-          .append("<label class=fl>卡池排序方向</label><select name=gachaSortOrder>")
-          .append(opt("newest", "由新到舊（2026 → 2023，預設）", config.gachaSortOrder))
-          .append(opt("oldest", "由舊到新（2023 → 2026）", config.gachaSortOrder))
+          .append("<label class=fl>").append(escapeHtml(tr("field.gacha_sort"))).append("</label><select name=gachaSortOrder>")
+          .append(opt("newest", escapeHtml(tr("opt.gs_newest")), config.gachaSortOrder))
+          .append(opt("oldest", escapeHtml(tr("opt.gs_oldest")), config.gachaSortOrder))
           .append("</select>")
-          .append("<label class=fl>快速搜尋並置頂指定卡池（進入轉蛋直達第 1 池）</label>")
-          .append("<input type=text id=gachaSearch placeholder='輸入關鍵字篩選（例：2023、BIRTHDAY、Kaho、PARTY）' oninput='filterGacha()'>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.gacha_pin"))).append("</label>")
+          .append("<input type=text id=gachaSearch placeholder='").append(escapeHtml(tr("field.gacha_search_ph"))).append("' oninput='filterGacha()'>")
           .append("<select name=gachaPinSeriesId id=gachaPinSelect>")
-          .append("<option value='0'").append(config.gachaPinSeriesId == 0 ? " selected" : "").append(">（不置頂 — 依排序顯示）</option>")
+          .append("<option value='0'").append(config.gachaPinSeriesId == 0 ? " selected" : "").append(">").append(escapeHtml(tr("field.gacha_pin_none"))).append("</option>")
           .append(buildGachaPinOptionsHtml())
           .append("</select></div>");
 
-        sb.append("<div class=card><h3><span>首頁、音遊與玩法設定</span></h3>")
-          .append(toggleRow("showBeginnerMission", "首頁左上「初心者ミッション」按鈕", config.showBeginnerMission))
-          .append(toggleRow("hideRedBadges", "全遊戲隱藏提示紅點", config.hideRedBadges))
-          .append(toggleRow("missionsDefaultCompleted", "所有任務與獎勵預設已完成", config.missionsDefaultCompleted))
-          .append(toggleRow("maxAllLevels", "全遊戲等級直接封頂（Fan Lv.9999／成員 999／曲熟練 50／舞台 LOVELIVE／音遊 LL100）", config.maxAllLevels))
-          .append(toggleRow("enableLoginBonus", "登入時進入 7 日登入獎勵畫面", config.enableLoginBonus))
-          .append(toggleRow("showMovieDownloadSize", "影片確認窗顯示真實 MB 容量", config.showMovieDownloadSize))
-          .append(toggleRow("disableVolumeAutoProtect", "停用 v6 初次啟動強制壓低主音量", config.disableVolumeAutoProtect))
-          .append("<label class=fl>首頁背景音樂模式</label><select name=homeBgmMode>")
-          .append(opt("v6", "v6 65 首官方 BGM 播放器（音遊零衝突）", config.homeBgmMode))
-          .append(opt("v5", "v5 原版隨季節自動 Home BGM", config.homeBgmMode))
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.gameplay"))).append("</span></h3>")
+          .append(toggleRow("showBeginnerMission", escapeHtml(tr("field.beginner_mission")), config.showBeginnerMission))
+          .append(toggleRow("hideRedBadges", escapeHtml(tr("field.hide_badges")), config.hideRedBadges))
+          .append(toggleRow("missionsDefaultCompleted", escapeHtml(tr("field.missions_done")), config.missionsDefaultCompleted))
+          .append(toggleRow("maxAllLevels", escapeHtml(tr("field.max_levels")), config.maxAllLevels))
+          .append(toggleRow("enableLoginBonus", escapeHtml(tr("field.login_bonus")), config.enableLoginBonus))
+          .append(toggleRow("showMovieDownloadSize", escapeHtml(tr("field.movie_size")), config.showMovieDownloadSize))
+          .append(toggleRow("disableVolumeAutoProtect", escapeHtml(tr("field.disable_vol_protect")), config.disableVolumeAutoProtect))
+          .append("<label class=fl>").append(escapeHtml(tr("field.home_bgm"))).append("</label><select name=homeBgmMode>")
+          .append(opt("v6", escapeHtml(tr("opt.bgm_v6")), config.homeBgmMode))
+          .append(opt("v5", escapeHtml(tr("opt.bgm_v5")), config.homeBgmMode))
           .append("</select>")
-          .append("<label class=fl>卡片與劇情解鎖模式</label><select name=unlockAll>")
-          .append(opt("1", "全解鎖典藏（全 549 卡／全曲／全劇情）", config.unlockAll ? "1" : "0"))
-          .append(opt("0", "純開荒養成（初始卡組＋抽卡收集）", config.unlockAll ? "1" : "0"))
+          .append("<label class=fl>").append(escapeHtml(tr("field.unlock_mode"))).append("</label><select name=unlockAll>")
+          .append(opt("1", escapeHtml(tr("opt.unlock_all")), config.unlockAll ? "1" : "0"))
+          .append(opt("0", escapeHtml(tr("opt.unlock_prog")), config.unlockAll ? "1" : "0"))
           .append("</select></div>");
 
-        sb.append("<div class=card><h3><span>標題畫面選單項目</span></h3>")
-          .append(toggleRow("titleShowCredits", "工作人員名單（Credits）", config.titleShowCredits))
-          .append(toggleRow("titleShowCopyright", "版權宣告（Copyright）", config.titleShowCopyright))
-          .append(toggleRow("titleShowClearCache", "清除快取（ClearCache）", config.titleShowClearCache))
-          .append(toggleRow("titleShowImportantNotice", "關服重要通知（ImportantNotice）", config.titleShowImportantNotice))
-          .append(toggleRow("titleShowRefundInfo", "有償 SIsCa 退款資訊（RefundInfo）", config.titleShowRefundInfo))
-          .append(toggleRow("titleShowLegacyOnlineButtons", "v5 線上遺留按鈕（引繼／客服／登出等）", config.titleShowLegacyOnlineButtons))
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.title_menu"))).append("</span></h3>")
+          .append(toggleRow("titleShowCredits", escapeHtml(tr("field.title_credits")), config.titleShowCredits))
+          .append(toggleRow("titleShowCopyright", escapeHtml(tr("field.title_copyright")), config.titleShowCopyright))
+          .append(toggleRow("titleShowClearCache", escapeHtml(tr("field.title_clear_cache")), config.titleShowClearCache))
+          .append(toggleRow("titleShowImportantNotice", escapeHtml(tr("field.title_notice")), config.titleShowImportantNotice))
+          .append(toggleRow("titleShowRefundInfo", escapeHtml(tr("field.title_refund")), config.titleShowRefundInfo))
+          .append(toggleRow("titleShowLegacyOnlineButtons", escapeHtml(tr("field.title_legacy")), config.titleShowLegacyOnlineButtons))
           .append("</div>");
 
-        sb.append("<div class=card><h3><span>資源路由設定</span></h3>")
-          .append(toggleRow("remoteAutoDownload", "啟用雲端按需自動下載（免預載直接邊玩邊載）", config.remoteAutoDownload))
-          .append(toggleRow("autoPromotePacks", "連續小檔請求自動高速預載該語意包（大幅加速貼紙／劇情／首啟）", config.autoPromotePacks))
-          .append("<label class=fl>高速下載併發連線數（1G 寬頻建議 32～48）</label><select name=downloadConcurrency>")
-          .append(opt("8", "8 連線（省電／行動網路）", String.valueOf(config.downloadConcurrency)))
-          .append(opt("16", "16 連線（一般 Wi-Fi）", String.valueOf(config.downloadConcurrency)))
-          .append(opt("24", "24 連線（高速）", String.valueOf(config.downloadConcurrency)))
-          .append(opt("32", "32 連線（1G 高速，預設）", String.valueOf(config.downloadConcurrency)))
-          .append(opt("48", "48 連線（千兆滿載）", String.valueOf(config.downloadConcurrency)))
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.assets"))).append("</span></h3>")
+          .append(toggleRow("remoteAutoDownload", escapeHtml(tr("field.remote_auto")), config.remoteAutoDownload))
+          .append(toggleRow("autoPromotePacks", escapeHtml(tr("field.auto_promote")), config.autoPromotePacks))
+          .append("<label class=fl>").append(escapeHtml(tr("field.concurrency"))).append("</label><select name=downloadConcurrency>")
+          .append(opt("8", escapeHtml(tr("opt.conc_8")), String.valueOf(config.downloadConcurrency)))
+          .append(opt("16", escapeHtml(tr("opt.conc_16")), String.valueOf(config.downloadConcurrency)))
+          .append(opt("24", escapeHtml(tr("opt.conc_24")), String.valueOf(config.downloadConcurrency)))
+          .append(opt("32", escapeHtml(tr("opt.conc_32")), String.valueOf(config.downloadConcurrency)))
+          .append(opt("48", escapeHtml(tr("opt.conc_48")), String.valueOf(config.downloadConcurrency)))
           .append("</select>")
-          .append("<label class=fl>遠端資源鏡像清單（每行一個網址，依序自動備援）</label><textarea name=remoteMirrors rows=2>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.mirrors"))).append("</label><textarea name=remoteMirrors rows=2>")
           .append(escapeHtml(config.remoteMirrors)).append("</textarea>")
-          .append("<label class=fl>資源模式</label><select name=assetMode>")
-          .append(opt("auto", "自動（本機資源包 → 區網 → 雲端邊玩邊載）", config.assetMode))
-          .append(opt("remote", "僅雲端語意包邊玩邊載", config.assetMode))
-          .append(opt("llpack", "僅本機分捲封裝 (.llpack)", config.assetMode))
-          .append(opt("lan", "僅區網資產伺服器", config.assetMode))
-          .append(opt("dir", "僅本機散檔目錄", config.assetMode))
+          .append("<label class=fl>").append(escapeHtml(tr("field.asset_mode"))).append("</label><select name=assetMode>")
+          .append(opt("auto", escapeHtml(tr("opt.asset_auto")), config.assetMode))
+          .append(opt("remote", escapeHtml(tr("opt.asset_remote")), config.assetMode))
+          .append(opt("llpack", escapeHtml(tr("opt.asset_llpack")), config.assetMode))
+          .append(opt("lan", escapeHtml(tr("opt.asset_lan")), config.assetMode))
+          .append(opt("dir", escapeHtml(tr("opt.asset_dir")), config.assetMode))
           .append("</select>")
-          .append("<label class=fl>.llpack 封裝目錄</label><input type=text name=llpackDir value='").append(escapeHtml(config.llpackDir)).append("'>")
-          .append("<label class=fl>區網資產伺服器 URL</label><input type=text name=lanUrl value='").append(escapeHtml(config.lanUrl)).append("' placeholder='http://192.168.1.10:18494'>")
-          .append("<label class=fl>散檔 D/ 目錄</label><input type=text name=rawDir value='").append(escapeHtml(config.rawDir)).append("'>")
-          .append("<div class=btnrow><button type=submit>儲存全部設定</button></div></div></form>");
+          .append("<label class=fl>").append(escapeHtml(tr("field.llpack_dir"))).append("</label><input type=text name=llpackDir value='").append(escapeHtml(config.llpackDir)).append("'>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.lan_url"))).append("</label><input type=text name=lanUrl value='").append(escapeHtml(config.lanUrl)).append("' placeholder='http://192.168.1.10:18494'>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.raw_dir"))).append("</label><input type=text name=rawDir value='").append(escapeHtml(config.rawDir)).append("'>")
+          .append("<div class=btnrow><button type=submit>").append(escapeHtml(tr("btn.save_all"))).append("</button></div></div></form>");
 
         // 3. Player Profile Card
-        sb.append("<div class=card><h3><span>玩家資料</span></h3><form method=POST action='/_offline/profile'>")
-          .append("<label class=fl>玩家名稱</label><input type=text name=playerName value='").append(escapeHtml(store.getPlayerName())).append("'>")
-          .append("<label class=fl>個人簡介</label><input type=text name=comment value='").append(escapeHtml(store.getComment())).append("'>")
-          .append("<div class=btnrow><button type=submit>更新玩家資料</button></div></form></div>");
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.profile"))).append("</span></h3><form method=POST action='/_offline/profile'>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.player_name"))).append("</label><input type=text name=playerName value='").append(escapeHtml(store.getPlayerName())).append("'>")
+          .append("<label class=fl>").append(escapeHtml(tr("field.comment"))).append("</label><input type=text name=comment value='").append(escapeHtml(store.getComment())).append("'>")
+          .append("<div class=btnrow><button type=submit>").append(escapeHtml(tr("btn.update_profile"))).append("</button></div></form></div>");
 
         // 4. Backup & Maintenance Card
-        sb.append("<div class=card><h3><span>存檔備份與維護</span></h3>")
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.backup"))).append("</span></h3>")
           .append("<div class=btnrow>")
-          .append("<a class='btn btn-ok' href='/_offline/save_export'>匯出存檔 (.db)</a>")
-          .append("<form method=POST action='/_offline/clear_cache' style='margin:0'><button class='btn-danger' type=submit>清除 App 熱快取</button></form>")
+          .append("<a class='btn btn-ok' href='/_offline/save_export'>").append(escapeHtml(tr("btn.export_save"))).append("</a>")
+          .append("<form method=POST action='/_offline/clear_cache' style='margin:0'><button class='btn-danger' type=submit>").append(escapeHtml(tr("btn.clear_cache"))).append("</button></form>")
           .append("</div>")
           .append("<form method=POST action='/_offline/save_import' enctype='multipart/form-data'>")
-          .append("<label class=fl>還原備份存檔 (.db)</label><input type=file name=file accept='.db,.sqlite,*/*'>")
-          .append("<div class=btnrow><button class='btn-warn' type=submit>匯入並覆蓋存檔</button></div></form></div>");
+          .append("<label class=fl>").append(escapeHtml(tr("field.import_file"))).append("</label><input type=file name=file accept='.db,.sqlite,*/*'>")
+          .append("<div class=btnrow><button class='btn-warn' type=submit>").append(escapeHtml(tr("btn.import_save"))).append("</button></div></form></div>");
 
         // 5. Recent Logs Card
-        sb.append("<div class=card><h3><span>最近本地伺服器日誌</span></h3><pre>");
+        sb.append("<div class=card><h3><span>").append(escapeHtml(tr("card.logs"))).append("</span></h3><pre>");
         synchronized (recentLogs) {
             for (String l : recentLogs) sb.append(escapeHtml(l)).append('\n');
         }
         sb.append("</pre></div>")
           .append("<script>")
+          .append("var T=").append(clientTJson).append(";")
+          .append("function tt(k){var s=T[k]||k;for(var i=1;i<arguments.length;i++){s=s.split('{'+(i-1)+'}').join(arguments[i]);}return s;}")
+          .append("function setLang(l){fetch('/_offline/i18n_set?lang='+encodeURIComponent(l)+'&json=1',{method:'POST'}).then(function(){if(window.AndroidConsole&&AndroidConsole.refreshToolbar)AndroidConsole.refreshToolbar();window.location='/ui?langsaved=1';});}")
+          .append("function reloadI18n(){fetch('/_offline/i18n_reload?json=1',{method:'POST'}).then(function(){if(window.AndroidConsole&&AndroidConsole.refreshToolbar)AndroidConsole.refreshToolbar();window.location='/ui?reloaded=1';});}")
+          .append("function exportMissing(){fetch('/_offline/i18n_export_missing?json=1',{method:'POST'}).then(function(r){return r.json();}).then(function(d){window.location='/ui?exported='+encodeURIComponent(d.count||0)+'&export_path='+encodeURIComponent(d.path||'');});}")
           .append("function toggleCustomTime(){var s=document.getElementById('timeMode');var w=document.getElementById('customTimeWrap');if(s&&w)w.style.display=(s.value==='custom'?'block':'none');}")
           .append("var G_ALL=[];(function(){var sel=document.getElementById('gachaPinSelect');if(!sel)return;for(var i=1;i<sel.options.length;i++){G_ALL.push([sel.options[i].value,sel.options[i].text]);}})();")
           .append("function filterGacha(){var q=(document.getElementById('gachaSearch').value||'').trim().toLowerCase();var sel=document.getElementById('gachaPinSelect');if(!sel)return;var cur=sel.value;sel.options.length=1;var hits=0;for(var i=0;i<G_ALL.length;i++){if(q===''||G_ALL[i][1].toLowerCase().indexOf(q)>=0){var o=document.createElement('option');o.value=G_ALL[i][0];o.text=G_ALL[i][1];if(o.value===cur)o.selected=true;sel.add(o);hits++;}}if(q!==''&&hits===1)sel.selectedIndex=1;}")
           .append("function fmtSz(b){if(!b||b<0)b=0;if(b>=1073741824)return (b/1073741824).toFixed(2)+' GB';return (b/1048576).toFixed(1)+' MB';}")
-          .append("function fmtEta(s){if(s==null||s<0)return '';if(s<60)return '剩餘約 '+s+' 秒';var m=Math.floor(s/60),r=s%60;return '剩餘約 '+m+' 分 '+(r<10?'0':'')+r+' 秒';}")
+          .append("function fmtEta(s){if(s==null||s<0)return '';if(s<60)return tt('pack.eta_sec',s);var m=Math.floor(s/60),r=s%60;return tt('pack.eta_min',m,(r<10?'0':'')+r);}")
           .append("function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}")
           .append("function openPerm(){if(window.AndroidConsole)AndroidConsole.openAllFilesPermission();}")
           .append("function closeConsole(){if(window.AndroidConsole&&AndroidConsole.closeConsole)AndroidConsole.closeConsole();}")
@@ -820,23 +970,23 @@ public final class LocalHttpServer {
           .append("function delPack(id){fetch('/_offline/pack_delete?id='+id,{method:'POST'}).then(function(){refreshPacks();});}")
           .append("function renderPacks(d){")
           .append("var b=document.getElementById('pmBadge'),s=document.getElementById('pmSummary'),act=document.getElementById('pmActive'),err=document.getElementById('pmErr'),gc=document.getElementById('pmGroups');")
-          .append("if(!d||!d.packs||!d.packs.length){if(b)b.textContent='無索引';return;}")
+          .append("if(!d||!d.packs||!d.packs.length){if(b)b.textContent=tt('pack.status.no_index');return;}")
           .append("var bc=document.getElementById('btnCoreRec'),ba=document.getElementById('btnAllPacks'),wc=document.getElementById('wBtnCore'),wa=document.getElementById('wBtnAll');")
-          .append("if(bc&&d.core_rec_bytes>0)bc.textContent='下載核心精選 ('+d.core_rec_count+' 包 · '+fmtSz(d.core_rec_bytes)+')';")
-          .append("if(ba&&d.total_bytes>0)ba.textContent='下載全部 '+d.total_count+' 包 ('+fmtSz(d.total_bytes)+')';")
-          .append("if(wc&&d.core_rec_bytes>0)wc.textContent='推薦：高速下載核心精選 ('+d.core_rec_count+' 包 · '+fmtSz(d.core_rec_bytes)+')';")
-          .append("if(wa&&d.total_bytes>0)wa.textContent='完整離線：下載全部 '+d.total_count+' 包 ('+fmtSz(d.total_bytes)+')';")
-          .append("b.textContent=d.installed_count+'/'+d.total_count+' 包本機離線';")
+          .append("if(bc&&d.core_rec_bytes>0)bc.textContent=tt('btn.dl_core_fmt',d.core_rec_count,fmtSz(d.core_rec_bytes));")
+          .append("if(ba&&d.total_bytes>0)ba.textContent=tt('btn.dl_all_fmt',d.total_count,fmtSz(d.total_bytes));")
+          .append("if(wc&&d.core_rec_bytes>0)wc.textContent=tt('welcome.btn_core_fmt',d.core_rec_count,fmtSz(d.core_rec_bytes));")
+          .append("if(wa&&d.total_bytes>0)wa.textContent=tt('welcome.btn_all_fmt',d.total_count,fmtSz(d.total_bytes));")
+          .append("b.textContent=tt('pack.status.offline_count',d.installed_count,d.total_count);")
           .append("b.className='pill '+(d.installed_count===d.total_count?'p-green':(d.is_busy?'p-amber':'p-slate'));")
           .append("var eff=d.effective_bytes!=null?d.effective_bytes:d.installed_bytes;")
-          .append("s.textContent='已下載 '+fmtSz(eff)+' / '+fmtSz(d.total_bytes)+'（已校驗 '+d.installed_count+'/'+d.total_count+' 包）'+(d.remote_hits>0?' · 本次雲端按需 '+d.remote_hits+' 檔 ('+fmtSz(d.remote_bytes)+')':'');")
-          .append("if(d.last_error){err.style.display='block';err.textContent='下載異常：'+d.last_error;}else{err.style.display='none';}")
+          .append("s.textContent=tt('pack.summary_fmt',fmtSz(eff),fmtSz(d.total_bytes),d.installed_count,d.total_count)+(d.remote_hits>0?tt('pack.summary_remote_hits',d.remote_hits,fmtSz(d.remote_bytes)):'');")
+          .append("if(d.last_error){err.style.display='block';err.textContent=tt('err.dl_prefix')+d.last_error;}else{err.style.display='none';}")
           .append("if(d.is_busy&&d.batch_total_bytes>0){")
           .append("act.style.display='block';")
           .append("var bpct=Math.min(100,Math.max(0,(d.batch_done_bytes*100)/d.batch_total_bytes));")
-          .append("var stateTxt=d.active_state==='verifying'?'SHA-256 校驗中':'多連線高速下載中';")
-          .append("var wTxt=d.active_workers>0?(' · '+d.active_workers+' 連線'):'';")
-          .append("document.getElementById('pmActTitle').textContent=stateTxt+'（完成 '+d.batch_done_count+'/'+d.batch_total_count+' 包'+wTxt+'）';")
+          .append("var stateTxt=d.active_state==='verifying'?tt('pack.state.verifying'):tt('pack.state.downloading');")
+          .append("var wTxt=d.active_workers>0?tt('pack.workers_fmt',d.active_workers):'';")
+          .append("document.getElementById('pmActTitle').textContent=stateTxt+' ('+d.batch_done_count+'/'+d.batch_total_count+wTxt+')';")
           .append("document.getElementById('pmActPct').textContent=bpct.toFixed(1)+'%';")
           .append("document.getElementById('pmActBar').style.width=bpct.toFixed(1)+'%';")
           .append("var spdM=d.speed_bps>0?(d.speed_bps/1048576):0;")
@@ -845,28 +995,32 @@ public final class LocalHttpServer {
           .append("document.getElementById('pmActMeta').textContent=fmtSz(d.batch_done_bytes)+' / '+fmtSz(d.batch_total_bytes)+spdTxt+etaTxt;")
           .append("var al=document.getElementById('pmActList');")
           .append("if(d.active_packs&&d.active_packs.length){")
-          .append("var ah='';for(var ai=0;ai<d.active_packs.length;ai++){var ap=d.active_packs[ai];var tag=ap.state==='verifying'?'校驗 ':'下載 ';ah+='<div class=actitem><div class=actitem-top><span>'+tag+esc(ap.title)+'</span><span>'+fmtSz(ap.done)+' / '+fmtSz(ap.total)+' ('+ap.pct.toFixed(1)+'%)</span></div><div class=pbar-sm><div class=pbar-sm-in style=\"width:'+ap.pct.toFixed(1)+'%;background:'+(ap.state==='verifying'?'#16a34a':'#2563eb')+'\"></div></div></div>';}")
+          .append("var ah='';for(var ai=0;ai<d.active_packs.length;ai++){var ap=d.active_packs[ai];var tag=ap.state==='verifying'?tt('pack.tag.verify'):tt('pack.tag.dl');ah+='<div class=actitem><div class=actitem-top><span>'+esc(tag+ap.title)+'</span><span>'+fmtSz(ap.done)+' / '+fmtSz(ap.total)+' ('+ap.pct.toFixed(1)+'%)</span></div><div class=pbar-sm><div class=pbar-sm-in style=\"width:'+ap.pct.toFixed(1)+'%;background:'+(ap.state==='verifying'?'#16a34a':'#2563eb')+'\"></div></div></div>';}")
           .append("al.innerHTML=ah;al.style.display='block';}else{al.style.display='none';}")
           .append("}else{act.style.display='none';}")
           .append("var order=['core','cards','audio','movie'],grps={};")
           .append("for(var i=0;i<d.packs.length;i++){var p=d.packs[i];if(!grps[p.group])grps[p.group]={label:p.group_label,items:[],sz:0,ins:0};grps[p.group].items.push(p);grps[p.group].sz+=p.size;if(p.status==='installed')grps[p.group].ins++;}")
           .append("var html='';for(var gi=0;gi<order.length;gi++){var gk=order[gi],g=grps[gk];if(!g)continue;")
-          .append("html+='<details class=pkgrp'+(PM_OPEN[gk]?' open':'')+' ontoggle=\"PM_OPEN[\\''+gk+'\\']=this.open\"><summary><span>'+g.label+'（'+g.ins+'/'+g.items.length+' · '+fmtSz(g.sz)+'）</span><button type=button class=\"btn-sm btn-ghost\" onclick=\"event.preventDefault();event.stopPropagation();dlGroup(\\''+gk+'\\')\">整組下載</button></summary>';")
+          .append("html+='<details class=pkgrp'+(PM_OPEN[gk]?' open':'')+' ontoggle=\"PM_OPEN[\\''+gk+'\\']=this.open\"><summary><span>'+esc(g.label)+' ('+g.ins+'/'+g.items.length+' · '+fmtSz(g.sz)+')</span><button type=button class=\"btn-sm btn-ghost\" onclick=\"event.preventDefault();event.stopPropagation();dlGroup(\\''+gk+'\\')\">'+esc(tt('btn.dl_group'))+'</button></summary>';")
           .append("for(var j=0;j<g.items.length;j++){var p=g.items[j];var stBadge,actBtn,barHtml='';")
-          .append("if(p.status==='installed'){stBadge='<span class=\"pill p-green\">已離線</span>';actBtn=p.deletable?'<button type=button class=\"btn-sm btn-ghost\" onclick=\"delPack('+p.id+')\">移除</button>':'';}")
+          .append("if(p.status==='installed'){stBadge='<span class=\"pill p-green\">'+esc(tt('pack.status.installed'))+'</span>';actBtn=p.deletable?'<button type=button class=\"btn-sm btn-ghost\" onclick=\"delPack('+p.id+')\">'+esc(tt('btn.remove'))+'</button>':'';}")
           .append("else if(p.status==='downloading'){stBadge='<span class=\"pill p-amber\">'+p.pct.toFixed(1)+'%</span>';actBtn='';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:'+p.pct.toFixed(1)+'%\"></div></div>';}")
-          .append("else if(p.status==='verifying'){stBadge='<span class=\"pill p-amber\">校驗中</span>';actBtn='';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:100%;background:#16a34a\"></div></div>';}")
-          .append("else if(p.status==='queued'){stBadge='<span class=\"pill p-amber\">排隊中</span>';actBtn='';}")
-          .append("else if(p.status==='partial'){stBadge='<span class=\"pill p-amber\">續傳 '+p.pct.toFixed(0)+'%</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">續傳</button>';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:'+p.pct.toFixed(1)+'%;background:#d97706\"></div></div>';}")
-          .append("else{stBadge='<span class=\"pill p-slate\">雲端按需</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">下載</button>';}")
+          .append("else if(p.status==='verifying'){stBadge='<span class=\"pill p-amber\">'+esc(tt('pack.status.verifying'))+'</span>';actBtn='';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:100%;background:#16a34a\"></div></div>';}")
+          .append("else if(p.status==='queued'){stBadge='<span class=\"pill p-amber\">'+esc(tt('pack.status.queued'))+'</span>';actBtn='';}")
+          .append("else if(p.status==='partial'){stBadge='<span class=\"pill p-amber\">'+esc(tt('pack.status.partial',p.pct.toFixed(0)))+'</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">'+esc(tt('btn.resume'))+'</button>';barHtml='<div class=pbar-sm><div class=pbar-sm-in style=\"width:'+p.pct.toFixed(1)+'%;background:#d97706\"></div></div>';}")
+          .append("else{stBadge='<span class=\"pill p-slate\">'+esc(tt('pack.status.cloud'))+'</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">'+esc(tt('btn.download'))+'</button>';}")
           .append("var subSz=(p.status==='downloading'||p.status==='partial')?(fmtSz(p.done_bytes)+' / '+fmtSz(p.size)):fmtSz(p.size);")
-          .append("html+='<div class=pkrow><div class=pkinfo><div class=pktitle>'+esc(p.title)+'</div><div class=pksub>'+esc(p.filename)+' · '+subSz+' · '+p.file_count+' 檔'+(p.error?' · <b style=color:#b91c1c>'+esc(p.error)+'</b>':'')+'</div>'+barHtml+'</div>'+stBadge+actBtn+'</div>';}")
+          .append("html+='<div class=pkrow><div class=pkinfo><div class=pktitle>'+esc(p.title)+'</div><div class=pksub>'+esc(p.filename)+' · '+subSz+' · '+esc(tt('pack.sub_files',p.file_count))+(p.error?' · <b style=color:#b91c1c>'+esc(p.error)+'</b>':'')+'</div>'+barHtml+'</div>'+stBadge+actBtn+'</div>';}")
           .append("html+='</details>';}gc.innerHTML=html;")
           .append("if(PM_TIMER){clearTimeout(PM_TIMER);PM_TIMER=null;}if(d.is_busy){PM_TIMER=setTimeout(refreshPacks,650);}}")
           .append("function refreshPacks(){fetch('/_offline/packs_status').then(function(r){return r.json();}).then(renderPacks).catch(function(){});}")
           .append("(function(){if(window.AndroidConsole){if(!AndroidConsole.hasAllFilesAccess()){var pb=document.getElementById('permBtn');if(pb)pb.style.display='inline-block';}var bg=document.getElementById('bgPlayBtn');if(bg)bg.style.display='inline-block';}refreshPacks();})();")
           .append("</script></body></html>");
         return sb.toString();
+    }
+
+    private String renderRenderStatsSafe() {
+        return renderI18nStatsLine();
     }
 
     private String buildGachaPinOptionsHtml() {

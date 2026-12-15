@@ -1,0 +1,40 @@
+name: Locale Validation & Progress
+
+on:
+  pull_request:
+    paths:
+      - 'locales/**'
+      - 'tools/i18n_*.py'
+  push:
+    branches:
+      - main
+    paths:
+      - 'locales/**'
+      - 'tools/i18n_*.py'
+
+jobs:
+  validate-locales:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Protect reference Japanese keys on contributor PRs
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'maintainer-ja-sync')
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          CHANGED_JA=$(git diff --name-only "$BASE_SHA" HEAD -- 'locales/ja/*.json' ':!locales/ja/console.json' || true)
+          if [ -n "$CHANGED_JA" ]; then
+            echo "::error::Reference files under locales/ja/ are read-only for community PRs: $CHANGED_JA"
+            exit 1
+          fi
+
+      - name: Validate JSON format, placeholders & TMP rich-text tags
+        run: |
+          python3 tools/i18n_check.py --strict --summary | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify runtime TSV packing
+        run: |
+          python3 tools/i18n_pack.py --locales-dir locales --out-dir /tmp/i18n_pack_ci

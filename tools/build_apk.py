@@ -28,8 +28,8 @@ import zipfile
 from pathlib import Path
 
 APP_LABEL = "リンクラ"
-APP_VERSION = "6.5.3"
-VERSION_CODE = "116503"
+APP_VERSION = "6.5.4"
+VERSION_CODE = "116504"
 
 
 def _detect_sdk_root() -> Path:
@@ -208,6 +208,7 @@ def compile_native_hook(native_dir: Path, work_dir: Path) -> Path:
         "-llog", "-ldl",
         "-o", str(out_so),
         str(native_dir / "v65_hook.cpp"),
+        str(native_dir / "v65_i18n.cpp"),
     ], timeout=60)
 
     if strip_bin.is_file():
@@ -716,6 +717,20 @@ def main() -> int:
             idx_cmd += ["--from-manifest", str(repo_manifest)]
         run(idx_cmd)
 
+    # 1c. Validate and compile 4-language locale packs into offline_init/locales/
+    run([
+        "python3",
+        str(proj / "tools" / "i18n_check.py"),
+        "--locales-dir", str(proj / "locales"),
+        "--strict",
+    ])
+    run([
+        "python3",
+        str(proj / "tools" / "i18n_pack.py"),
+        "--locales-dir", str(proj / "locales"),
+        "--out-dir", str(offline_init / "locales"),
+    ])
+
     # 2. Patch Unity data.unity3d once (shared across both package IDs)
     patched_unity_data = FAST_TMP / "data_v650.unity3d"
     if not (args.fast and patched_unity_data.is_file()):
@@ -724,6 +739,7 @@ def main() -> int:
             str(proj / "tools" / "patch_unity_data.py"),
             "--apk", str(archive / "raw" / "base.apk"),
             "--out", str(patched_unity_data),
+            "--locales-dir", str(proj / "locales"),
         ])
 
     # 3. Compile embedded Java server & in-app WebView console -> classes3.dex

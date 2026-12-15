@@ -29,10 +29,15 @@ import java.util.Iterator;
 public final class OfflineApplication extends Application {
     private static final String TAG = "LinkLikeBoot";
     private static volatile LocalHttpServer serverInstance;
+    private static volatile I18nManager i18nInstance;
     private static volatile int activePort = ConfigStore.DEFAULT_PORT;
 
     public static int getActivePort() {
         return activePort;
+    }
+
+    public static I18nManager getI18n() {
+        return i18nInstance;
     }
 
     @Override
@@ -66,7 +71,7 @@ public final class OfflineApplication extends Application {
 
         String variant = "v650";
         int serverPort = ConfigStore.DEFAULT_PORT;
-        String appVersion = "6.5.3";
+        String appVersion = "6.5.4";
         try {
             JSONObject vj = new JSONObject(readAssetText("offline_init/variant.json"));
             variant = vj.optString("variant", variant);
@@ -142,25 +147,28 @@ public final class OfflineApplication extends Application {
             Log.i(TAG, "Refreshed masterdata DBs to revision " + masterRev);
         }
 
-        // 4. Start embedded local HTTP server
+        // 4. Start embedded local HTTP server & 4-language locale manager
         ConfigStore config = new ConfigStore(this);
         config.applyVariantInfo(variant, serverPort, appVersion);
+        I18nManager i18n = new I18nManager(this, config);
+        i18nInstance = i18n;
         SaveStore store = new SaveStore(this, masterRo);
-        AssetRouteHandler assetHandler = new AssetRouteHandler(this, config, extFiles);
-        PackDownloadManager packDownloader = new PackDownloadManager(assetHandler, config);
+        AssetRouteHandler assetHandler = new AssetRouteHandler(this, config, extFiles, i18n);
+        PackDownloadManager packDownloader = new PackDownloadManager(assetHandler, config, i18n);
         assetHandler.setPackDownloader(packDownloader);
         M1ApiHandler apiHandler = new M1ApiHandler(store, config);
 
-        serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, packDownloader, apiHandler);
+        serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, packDownloader, apiHandler, i18n);
         serverInstance.start();
 
         // 4b. Auto-present Offline Console welcome prompt once on brand-new installs with no local packs
         registerFirstLaunchGuide(config, assetHandler);
 
-        // 5. Load libv65hook.so & install all v6.5 runtime hooks before Unity starts
+        // 5. Load libv65hook.so, install all v6.5 runtime hooks, and sync initial active language before Unity starts
         boolean hookOk = NativeBridge.init(this, config, store, assetHandler);
+        i18n.syncToNative();
         Log.i(TAG, "OfflineApplication bootstrap complete [" + variant + " / " + getPackageName() +
-              " / hooks=" + hookOk + "]. Server on 127.0.0.1:" + serverPort);
+              " / hooks=" + hookOk + " / lang=" + i18n.getEffectiveLang() + "]. Server on 127.0.0.1:" + serverPort);
     }
 
     private void registerFirstLaunchGuide(final ConfigStore config, final AssetRouteHandler assets) {

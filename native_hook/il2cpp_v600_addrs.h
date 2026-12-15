@@ -37,8 +37,20 @@ constexpr uintptr_t kRectGetSizeDelta          = 0x08AF22E0;
 constexpr uintptr_t kRectSetAnchorMin          = 0x08AF201C;
 constexpr uintptr_t kRectSetAnchorMax          = 0x08AF2138;
 constexpr uintptr_t kRectSetPivot              = 0x08AF248C;
+constexpr uintptr_t kTmpTextGetText            = 0x08A253E8;
 constexpr uintptr_t kTmpTextSetText            = 0x08A254D0;
+constexpr uintptr_t kTmpTextSetTextBool        = 0x08A2A7BC;
+constexpr uintptr_t kTmpTextGetFontSize        = 0x08A2614C;
+constexpr uintptr_t kTmpTextGetEnableAutoSizing = 0x08A2637C;
+constexpr uintptr_t kTmpTextSetEnableAutoSizing = 0x08A26384;
+constexpr uintptr_t kTmpTextSetFontSizeMin     = 0x08A263D8;
+constexpr uintptr_t kTmpTextSetFontSizeMax     = 0x08A26428;
+constexpr uintptr_t kHookTmpUguiOnEnable       = 0x08A01BE8;
+constexpr uintptr_t kHookTmp3dOnEnable         = 0x089FAA1C;
+constexpr uintptr_t kUiTextGetText             = 0x08D49930;
 constexpr uintptr_t kUiTextSetText             = 0x08D49938;
+constexpr uintptr_t kHookUiTextOnEnable        = 0x08D4A03C;
+constexpr uintptr_t kTmpSettingsGetFallbackFonts = 0x08A42D60;
 constexpr uintptr_t kGraphicSetRaycastTarget   = 0x08BD3684;
 constexpr uintptr_t kButtonGetOnClick          = 0x08BC85FC;
 constexpr uintptr_t kUnityEventRemoveAll       = 0x08AF9C18;
@@ -182,6 +194,10 @@ constexpr size_t kSchoolBadgeGo           = 0x20;
 constexpr size_t kMusicSelectMissionGo    = 0x68;
 constexpr size_t kCircleBadgeGo           = 0x20;
 constexpr size_t kNewRaidItemBadgeGo      = 0x30;
+
+// TMPro.TMP_Text auto-sizing min/max fields (verified via /tmp/lovelive_re/dump.cs)
+constexpr size_t kTmpFontSizeMin          = 0x250;
+constexpr size_t kTmpFontSizeMax          = 0x254;
 
 } // namespace off
 

@@ -43,7 +43,7 @@ public final class AssetRouteHandler {
     private static final String TAG = "LinkLikeAsset";
     private static final int ENTRY_SIZE = 44; // 26B name + 2B vol + 8B offset + 8B length
     private static final long REDIRECT_TTL_MS = 30L * 60L * 1000L; // 30 min (GitHub signed CDN URL TTL is ~60 min)
-    private static final String USER_AGENT = "LinkLikeOffline/6.5.3";
+    private static final String USER_AGENT = "LinkLikeOffline/6.5.4";
 
     public static final class PackMeta {
         public final int id;
@@ -118,6 +118,7 @@ public final class AssetRouteHandler {
 
     private final Context ctx;
     private final ConfigStore config;
+    private final I18nManager i18n;
     private final File externalBaseDir;
     private final File internalPacksDir;
     private final File externalPacksDir;
@@ -187,9 +188,10 @@ public final class AssetRouteHandler {
         }
     }
 
-    public AssetRouteHandler(Context ctx, ConfigStore config, File externalBaseDir) {
+    public AssetRouteHandler(Context ctx, ConfigStore config, File externalBaseDir, I18nManager i18n) {
         this.ctx = ctx;
         this.config = config;
+        this.i18n = i18n;
         this.externalBaseDir = externalBaseDir;
         this.internalPacksDir = ctx != null ? new File(ctx.getFilesDir(), "offline_packs") : null;
         this.externalPacksDir = externalBaseDir != null ? new File(externalBaseDir, "offline_packs") : null;
@@ -437,26 +439,32 @@ public final class AssetRouteHandler {
         }
     }
 
+    private String tr(String key, Object... args) {
+        return i18n != null ? i18n.t(key, args) : key;
+    }
+
     public String getStatusSummary() {
         int totalPacks = semanticPacks.length;
         int installedPacks = countInstalledSemanticPacks();
         if (totalPacks > 0 && installedPacks == totalPacks) {
-            return "llpack active: " + installedPacks + "/" + totalPacks + " 語意包完整離線";
+            return tr("asset.summary.llpack_full", installedPacks, totalPacks);
         }
         if (legacyIdxBytes != null && legacyPackDir != null) {
             return "llpack active: " + legacyIdxCount + " entries @ " + legacyPackDir.getAbsolutePath();
         }
         if (config.lanUrl != null && !config.lanUrl.isEmpty() && ("auto".equals(config.assetMode) || "lan".equals(config.assetMode))) {
-            return "LAN active: " + config.lanUrl;
+            return tr("asset.summary.lan", config.lanUrl);
         }
         if (embeddedIdxBytes != null && totalPacks > 0 && config.remoteAutoDownload) {
             String hits = remoteHitCount.get() > 0
-                ? String.format(Locale.US, " · 本次雲端載入 %d 檔 (%.1f MB)", remoteHitCount.get(), remoteBytesDownloaded.get() / (1024.0 * 1024.0))
+                ? tr("asset.summary.cloud_hits",
+                     remoteHitCount.get(),
+                     String.format(Locale.US, "%.1f", remoteBytesDownloaded.get() / (1024.0 * 1024.0)))
                 : "";
             if (installedPacks > 0) {
-                return "混合離線 (" + installedPacks + "/" + totalPacks + " 包本機 + 雲端邊玩邊載)" + hits;
+                return tr("asset.summary.hybrid", installedPacks, totalPacks) + hits;
             }
-            return "雲端邊玩邊載就緒 (0/" + totalPacks + " 包本機)" + hits;
+            return tr("asset.summary.cloud_only", totalPacks) + hits;
         }
         return "Native / no external pack loaded";
     }

@@ -28,8 +28,12 @@ public final class ConfigStore {
     // Build identity (read from assets/offline_init/variant.json)
     public volatile String variant = "v650";
     public volatile int serverPort = DEFAULT_PORT;
-    public volatile String appVersion = "6.5.3";
+    public volatile String appVersion = "6.5.4";
     public volatile String packageId = "com.oddno.lovelive";
+
+    // Language & translator preview
+    public volatile String language = "auto"; // auto | ja | en | zh-CN | zh-TW
+    public volatile boolean translatorCollectMissing = false;
 
     // Asset routing & high-speed downloader
     public volatile String assetMode = "auto"; // auto | llpack | lan | dir | remote
@@ -214,6 +218,8 @@ public final class ConfigStore {
                 titleShowImportantNotice = o.optBoolean("titleShowImportantNotice", false);
                 titleShowRefundInfo = o.optBoolean("titleShowRefundInfo", false);
                 titleShowLegacyOnlineButtons = o.optBoolean("titleShowLegacyOnlineButtons", false);
+                language = o.optString("language", "auto");
+                translatorCollectMissing = o.optBoolean("translatorCollectMissing", false);
             }
         } catch (Exception ignored) {
         }
@@ -263,6 +269,8 @@ public final class ConfigStore {
             o.put("titleShowImportantNotice", titleShowImportantNotice);
             o.put("titleShowRefundInfo", titleShowRefundInfo);
             o.put("titleShowLegacyOnlineButtons", titleShowLegacyOnlineButtons);
+            o.put("language", language);
+            o.put("translatorCollectMissing", translatorCollectMissing);
 
             try (FileOutputStream fos = new FileOutputStream(configFile)) {
                 fos.write(o.toString(2).getBytes(StandardCharsets.UTF_8));

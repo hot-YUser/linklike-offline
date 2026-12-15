@@ -1,8 +1,11 @@
 #include "arm64_hook.h"
 #include "il2cpp_v600_addrs.h"
+#include "v65_i18n.h"
 
+#include <algorithm>
 #include <android/log.h>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -11,6 +14,7 @@
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 using namespace v65;
 
@@ -32,6 +36,10 @@ static std::atomic<bool> g_header_dirty{false};
 static std::atomic<bool> g_home_dirty{false};
 static std::atomic<bool> g_time_dirty{false};
 static std::atomic<bool> g_login_bonus_shown{false};
+static v65::I18nEngine g_i18n;
+static std::atomic<bool> g_i18n_dirty{false};
+static std::atomic<bool> g_tmp_fallback_logged{false};
+static thread_local bool t_in_i18n = false;
 
 // JNI bridge globals
 static JavaVM* g_jvm = nullptr;
@@ -144,12 +152,25 @@ inline void* mk_str(const char* utf8) {
 inline std::string il2cpp_str_to_utf8(void* str_obj) {
     if (!str_obj) return {};
     int32_t len = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(str_obj) + 0x10);
-    if (len <= 0 || len > 4096) return {};
+    if (len <= 0 || len > 16384) return {};
     const uint16_t* chars = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(str_obj) + 0x14);
     std::string out;
     out.reserve(static_cast<size_t>(len));
     for (int32_t i = 0; i < len; ++i) {
         uint16_t c = chars[i];
+        if (c >= 0xD800 && c <= 0xDBFF && (i + 1) < len) {
+            uint16_t c2 = chars[i + 1];
+            if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+                uint32_t cp = 0x10000u + (((static_cast<uint32_t>(c) - 0xD800u) << 10) |
+                                          (static_cast<uint32_t>(c2) - 0xDC00u));
+                out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                ++i;
+                continue;
+            }
+        }
         if (c < 0x80) {
             out.push_back(static_cast<char>(c));
         } else if (c < 0x800) {
@@ -162,6 +183,46 @@ inline std::string il2cpp_str_to_utf8(void* str_obj) {
         }
     }
     return out;
+}
+
+inline jstring utf8_to_jni_string(JNIEnv* env, const std::string& utf8) {
+    if (utf8.empty()) return env->NewStringUTF("");
+    std::vector<jchar> utf16;
+    utf16.reserve(utf8.size());
+    size_t i = 0;
+    const size_t n = utf8.size();
+    while (i < n) {
+        uint8_t b = static_cast<uint8_t>(utf8[i]);
+        uint32_t cp = 0xFFFDu;
+        if (b < 0x80) {
+            cp = b;
+            i += 1;
+        } else if ((b & 0xE0) == 0xC0 && i + 1 < n) {
+            cp = ((b & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((b & 0xF0) == 0xE0 && i + 2 < n) {
+            cp = ((b & 0x0Fu) << 12) |
+                 ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((b & 0xF8) == 0xF0 && i + 3 < n) {
+            cp = ((b & 0x07u) << 18) |
+                 ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(utf8[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFFu) {
+            utf16.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000u;
+            utf16.push_back(static_cast<jchar>(0xD800u | (cp >> 10)));
+            utf16.push_back(static_cast<jchar>(0xDC00u | (cp & 0x3FFu)));
+        }
+    }
+    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
 inline void* find_system_type(const char* ns, const char* name) {
@@ -554,6 +615,8 @@ static void apply_header_layout() {
 }
 
 static void relabel_setting_menu_inquiry(void* popup);
+static void refresh_all_live_texts();
+static void log_tmp_settings_fallback_once();
 
 using fn_HeaderItemNormal_Init = void (*)(void*, void*);
 static fn_HeaderItemNormal_Init orig_HeaderItemNormal_Init = nullptr;
@@ -565,12 +628,16 @@ static void hook_HeaderItemNormal_Init(void* self, void* mi) {
     g_chapter_point_trigger = nullptr;
     g_offline_badge_btn = nullptr;
     apply_header_layout();
+    log_tmp_settings_fallback_once();
 }
 
 using fn_CommonHeader_Update = void (*)(void*, void*);
 static fn_CommonHeader_Update orig_CommonHeader_Update = nullptr;
 static void hook_CommonHeader_Update(void* self, void* mi) {
     orig_CommonHeader_Update(self, mi);
+    if (g_i18n_dirty.exchange(false)) {
+        refresh_all_live_texts();
+    }
     if (g_header_dirty.exchange(false)) {
         apply_header_layout();
     }
@@ -1135,6 +1202,9 @@ static void configure_title_menu_popup(void* popup) {
 using fn_BasePopup_OpenAsync = UniTask (*)(void*, void*);
 static fn_BasePopup_OpenAsync orig_BasePopup_OpenAsync = nullptr;
 static UniTask hook_BasePopup_OpenAsync(void* self, void* mi) {
+    if (g_i18n_dirty.exchange(false)) {
+        refresh_all_live_texts();
+    }
     if (self) {
         std::string name = u_obj_get_name(self);
         if (name.rfind("TitleMenuPopup", 0) == 0) {
@@ -1256,6 +1326,250 @@ static void hook_HomeMenu_FriendBadge(void* self, bool is_active, void* /*mi*/) 
     if (!self) return;
     void* go = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + 0x60);
     if (go) u_go_set_active(go, get_cfg().hideRedBadges ? false : is_active);
+}
+
+// ============================================================================
+// 12. Live Text Localization (TMP_Text & UnityEngine.UI.Text hooks)
+// ============================================================================
+struct ScopedI18nGuard {
+    bool prev;
+    ScopedI18nGuard() : prev(t_in_i18n) { t_in_i18n = true; }
+    ~ScopedI18nGuard() { t_in_i18n = prev; }
+};
+
+struct TrackedText {
+    WeakUnityRef ref;
+    bool is_tmp = true;
+    std::string orig_ja;
+    std::string last_applied;
+    bool auto_sized_by_us = false;
+    bool orig_auto_sizing = false;
+    float orig_min = 0.0f;
+    float orig_max = 0.0f;
+};
+static std::unordered_map<void*, TrackedText> g_live_texts;
+
+using fn_TmpText_SetText = void (*)(void*, void*, void*);
+using fn_TmpText_SetTextBool = void (*)(void*, void*, bool, void*);
+using fn_TmpUgui_OnEnable = void (*)(void*, void*);
+using fn_Tmp3d_OnEnable = void (*)(void*, void*);
+using fn_UiText_SetText = void (*)(void*, void*, void*);
+using fn_UiText_OnEnable = void (*)(void*, void*);
+
+static fn_TmpText_SetText orig_TmpText_SetText = nullptr;
+static fn_TmpText_SetTextBool orig_TmpText_SetTextBool = nullptr;
+static fn_TmpUgui_OnEnable orig_TmpUgui_OnEnable = nullptr;
+static fn_Tmp3d_OnEnable orig_Tmp3d_OnEnable = nullptr;
+static fn_UiText_SetText orig_UiText_SetText = nullptr;
+static fn_UiText_OnEnable orig_UiText_OnEnable = nullptr;
+
+static void prune_live_texts_if_needed() {
+    if (g_live_texts.size() <= 1024) return;
+    for (auto it = g_live_texts.begin(); it != g_live_texts.end(); ) {
+        if (!it->second.ref.get_alive()) {
+            it->second.ref.clear();
+            it = g_live_texts.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_live_texts.begin(); g_live_texts.size() > 1024 && it != g_live_texts.end(); ) {
+        it->second.ref.clear();
+        it = g_live_texts.erase(it);
+    }
+}
+
+static void apply_tmp_autosize_for_lang(void* comp, TrackedText& entry,
+                                        const std::string& lang, bool translated_hit,
+                                        const std::string& final_text) {
+    if (!entry.is_tmp || !comp || !is_unity_alive(comp)) return;
+    const bool want_auto = (lang == "en") && translated_hit && !final_text.empty() &&
+                           (final_text.find('\n') == std::string::npos) &&
+                           (final_text != entry.orig_ja);
+    if (want_auto) {
+        if (!entry.auto_sized_by_us) {
+            bool cur_auto = fn_at<bool (*)(void*, void*)>(va::kTmpTextGetEnableAutoSizing)(comp, nullptr);
+            if (!cur_auto) {
+                float cur_sz = fn_at<float (*)(void*, void*)>(va::kTmpTextGetFontSize)(comp, nullptr);
+                if (cur_sz > 1.0f) {
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(comp);
+                    entry.orig_auto_sizing = false;
+                    entry.orig_min = *reinterpret_cast<const float*>(p + off::kTmpFontSizeMin);
+                    entry.orig_max = *reinterpret_cast<const float*>(p + off::kTmpFontSizeMax);
+                    entry.auto_sized_by_us = true;
+                    float min_sz = std::max(10.0f, cur_sz * 0.65f);
+                    if (min_sz > cur_sz) min_sz = cur_sz;
+                    ScopedI18nGuard g;
+                    fn_at<void (*)(void*, float, void*)>(va::kTmpTextSetFontSizeMin)(comp, min_sz, nullptr);
+                    fn_at<void (*)(void*, float, void*)>(va::kTmpTextSetFontSizeMax)(comp, cur_sz, nullptr);
+                    fn_at<void (*)(void*, bool, void*)>(va::kTmpTextSetEnableAutoSizing)(comp, true, nullptr);
+                }
+            }
+        }
+    } else if (entry.auto_sized_by_us) {
+        ScopedI18nGuard g;
+        fn_at<void (*)(void*, bool, void*)>(va::kTmpTextSetEnableAutoSizing)(comp, entry.orig_auto_sizing, nullptr);
+        fn_at<void (*)(void*, float, void*)>(va::kTmpTextSetFontSizeMin)(comp, entry.orig_min, nullptr);
+        fn_at<void (*)(void*, float, void*)>(va::kTmpTextSetFontSizeMax)(comp, entry.orig_max, nullptr);
+        entry.auto_sized_by_us = false;
+    }
+}
+
+static bool process_live_text(void* self, bool is_tmp, const std::string& incoming,
+                              bool from_on_enable, std::string& out_applied) {
+    if (!self || incoming.empty()) return false;
+    auto existing = g_live_texts.find(self);
+    if (existing == g_live_texts.end() && !v65::I18nEngine::has_cjk_or_kana(incoming)) {
+        return false;
+    }
+    prune_live_texts_if_needed();
+    auto& entry = g_live_texts[self];
+    if (entry.ref.get_alive() != self) {
+        entry.ref.clear();
+        entry = TrackedText{};
+        entry.is_tmp = is_tmp;
+        entry.ref.set(self);
+    } else {
+        entry.is_tmp = is_tmp;
+    }
+
+    if (from_on_enable && !entry.orig_ja.empty() &&
+        (incoming == entry.last_applied || incoming == entry.orig_ja)) {
+        // Reuse preserved original Japanese string across disable/re-enable cycles
+    } else {
+        entry.orig_ja = incoming;
+    }
+
+    std::string translated;
+    bool hit = g_i18n.translate(entry.orig_ja, translated);
+    out_applied = hit ? translated : entry.orig_ja;
+    entry.last_applied = out_applied;
+    apply_tmp_autosize_for_lang(self, entry, g_i18n.active_lang(), hit, out_applied);
+    return out_applied != incoming;
+}
+
+static void refresh_all_live_texts() {
+    if (g_live_texts.empty()) return;
+    const std::string lang = g_i18n.active_lang();
+    ScopedI18nGuard g;
+    for (auto it = g_live_texts.begin(); it != g_live_texts.end(); ) {
+        void* comp = it->second.ref.get_alive();
+        if (!comp || comp != it->first) {
+            it->second.ref.clear();
+            it = g_live_texts.erase(it);
+            continue;
+        }
+        TrackedText& entry = it->second;
+        if (!entry.orig_ja.empty()) {
+            std::string translated;
+            bool hit = g_i18n.translate(entry.orig_ja, translated);
+            std::string next = hit ? translated : entry.orig_ja;
+            if (next != entry.last_applied || entry.auto_sized_by_us) {
+                apply_tmp_autosize_for_lang(comp, entry, lang, hit, next);
+                if (next != entry.last_applied) {
+                    entry.last_applied = next;
+                    if (entry.is_tmp && orig_TmpText_SetText) {
+                        orig_TmpText_SetText(comp, mk_str(next.c_str()), nullptr);
+                    } else if (!entry.is_tmp && orig_UiText_SetText) {
+                        orig_UiText_SetText(comp, mk_str(next.c_str()), nullptr);
+                    }
+                }
+            }
+        }
+        ++it;
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag, "Refreshed %zu live text components (lang=%s)",
+                        g_live_texts.size(), lang.c_str());
+}
+
+static void log_tmp_settings_fallback_once() {
+    if (g_tmp_fallback_logged.exchange(true)) return;
+    void* list = fn_at<void* (*)(void*)>(va::kTmpSettingsGetFallbackFonts)(nullptr);
+    int32_t count = list ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(list) + 0x18) : -1;
+    __android_log_print(ANDROID_LOG_INFO, kTag, "TMP_Settings fallbackFontAssets count=%d", count);
+}
+
+static void hook_TmpText_SetText(void* self, void* value, void* mi) {
+    if (t_in_i18n || !self || !value) {
+        orig_TmpText_SetText(self, value, mi);
+        return;
+    }
+    std::string incoming = il2cpp_str_to_utf8(value);
+    if (incoming.empty()) {
+        orig_TmpText_SetText(self, value, mi);
+        return;
+    }
+    std::string applied;
+    bool changed = process_live_text(self, true, incoming, false, applied);
+    ScopedI18nGuard g;
+    orig_TmpText_SetText(self, changed ? mk_str(applied.c_str()) : value, mi);
+}
+
+static void hook_TmpText_SetTextBool(void* self, void* sourceText, bool syncTextInputBox, void* mi) {
+    if (t_in_i18n || !self || !sourceText) {
+        orig_TmpText_SetTextBool(self, sourceText, syncTextInputBox, mi);
+        return;
+    }
+    std::string incoming = il2cpp_str_to_utf8(sourceText);
+    if (incoming.empty()) {
+        orig_TmpText_SetTextBool(self, sourceText, syncTextInputBox, mi);
+        return;
+    }
+    std::string applied;
+    bool changed = process_live_text(self, true, incoming, false, applied);
+    ScopedI18nGuard g;
+    orig_TmpText_SetTextBool(self, changed ? mk_str(applied.c_str()) : sourceText, syncTextInputBox, mi);
+}
+
+static void handle_tmp_on_enable(void* self) {
+    if (t_in_i18n || !self || !is_unity_alive(self)) return;
+    void* cur_s = fn_at<void* (*)(void*, void*)>(va::kTmpTextGetText)(self, nullptr);
+    std::string cur = il2cpp_str_to_utf8(cur_s);
+    if (cur.empty()) return;
+    std::string applied;
+    if (orig_TmpText_SetText && process_live_text(self, true, cur, true, applied)) {
+        ScopedI18nGuard g;
+        orig_TmpText_SetText(self, mk_str(applied.c_str()), nullptr);
+    }
+}
+
+static void hook_TmpUgui_OnEnable(void* self, void* mi) {
+    orig_TmpUgui_OnEnable(self, mi);
+    handle_tmp_on_enable(self);
+}
+
+static void hook_Tmp3d_OnEnable(void* self, void* mi) {
+    orig_Tmp3d_OnEnable(self, mi);
+    handle_tmp_on_enable(self);
+}
+
+static void hook_UiText_SetText(void* self, void* value, void* mi) {
+    if (t_in_i18n || !self || !value) {
+        orig_UiText_SetText(self, value, mi);
+        return;
+    }
+    std::string incoming = il2cpp_str_to_utf8(value);
+    if (incoming.empty()) {
+        orig_UiText_SetText(self, value, mi);
+        return;
+    }
+    std::string applied;
+    bool changed = process_live_text(self, false, incoming, false, applied);
+    ScopedI18nGuard g;
+    orig_UiText_SetText(self, changed ? mk_str(applied.c_str()) : value, mi);
+}
+
+static void hook_UiText_OnEnable(void* self, void* mi) {
+    orig_UiText_OnEnable(self, mi);
+    if (t_in_i18n || !self || !is_unity_alive(self)) return;
+    void* cur_s = fn_at<void* (*)(void*, void*)>(va::kUiTextGetText)(self, nullptr);
+    std::string cur = il2cpp_str_to_utf8(cur_s);
+    if (cur.empty()) return;
+    std::string applied;
+    if (orig_UiText_SetText && process_live_text(self, false, cur, true, applied)) {
+        ScopedI18nGuard g;
+        orig_UiText_SetText(self, mk_str(applied.c_str()), nullptr);
+    }
 }
 
 // ============================================================================
@@ -1405,6 +1719,20 @@ static bool install_all_hooks() {
     H(va::kHookHomeMenuFriendBadge, reinterpret_cast<void*>(hook_HomeMenu_FriendBadge),
       nullptr, 0xF81F0FFEu, "HomeMenu::SetFriendBadge");
 
+    // 12. Live text localization hooks (TMP_Text + UI.Text)
+    H(va::kTmpTextSetText, reinterpret_cast<void*>(hook_TmpText_SetText),
+      reinterpret_cast<void**>(&orig_TmpText_SetText), 0xF81E0FFEu, "TMP_Text::set_text");
+    H(va::kTmpTextSetTextBool, reinterpret_cast<void*>(hook_TmpText_SetTextBool),
+      reinterpret_cast<void**>(&orig_TmpText_SetTextBool), 0xF81E0FFEu, "TMP_Text::SetText(string,bool)");
+    H(va::kHookTmpUguiOnEnable, reinterpret_cast<void*>(hook_TmpUgui_OnEnable),
+      reinterpret_cast<void**>(&orig_TmpUgui_OnEnable), 0xF81E0FFEu, "TextMeshProUGUI::OnEnable");
+    H(va::kHookTmp3dOnEnable, reinterpret_cast<void*>(hook_Tmp3d_OnEnable),
+      reinterpret_cast<void**>(&orig_Tmp3d_OnEnable), 0xF81E0FFEu, "TextMeshPro::OnEnable");
+    H(va::kUiTextSetText, reinterpret_cast<void*>(hook_UiText_SetText),
+      reinterpret_cast<void**>(&orig_UiText_SetText), 0xA9BE57FEu, "UI.Text::set_text");
+    H(va::kHookUiTextOnEnable, reinterpret_cast<void*>(hook_UiText_OnEnable),
+      reinterpret_cast<void**>(&orig_UiText_OnEnable), 0xF81E0FFEu, "UI.Text::OnEnable");
+
     __android_log_print(ANDROID_LOG_INFO, kTag, "v6.5 native hooks installed: %d active", ok);
     return ok >= 20;
 }
@@ -1492,6 +1820,37 @@ Java_com_linklike_offline_NativeBridge_nativeUpdateConfig(
                         (int)headerShowOfflineBadge, (int)headerShowJewel, (int)showBeginnerMission,
                         (int)enableLoginBonus, (int)homeBgmUseV5, (int)showMovieDownloadSize,
                         (int)hideRedBadges, (int)gachaPinSeriesId, (int)gachaSortOldestFirst);
+}
+
+JNIEXPORT void JNICALL
+Java_com_linklike_offline_NativeBridge_nativeReloadI18n(
+    JNIEnv* env, jclass /*clazz*/,
+    jstring jlang, jstring jexactPath, jstring jpatternPath, jboolean collectMissing
+) {
+    auto to_std = [env](jstring js) -> std::string {
+        if (!js) return {};
+        const char* p = env->GetStringUTFChars(js, nullptr);
+        std::string s = p ? p : "";
+        if (p) env->ReleaseStringUTFChars(js, p);
+        return s;
+    };
+    std::string lang = to_std(jlang);
+    std::string exact_path = to_std(jexactPath);
+    std::string pattern_path = to_std(jpatternPath);
+    g_i18n.reload(lang, exact_path, pattern_path, collectMissing != JNI_FALSE);
+    g_i18n_dirty.store(true);
+    __android_log_print(ANDROID_LOG_INFO, kTag, "Reloaded i18n dictionary: %s",
+                        g_i18n.get_stats_json().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_linklike_offline_NativeBridge_nativeExportMissingJson(JNIEnv* env, jclass /*clazz*/) {
+    return utf8_to_jni_string(env, g_i18n.export_missing_json());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_linklike_offline_NativeBridge_nativeGetI18nStats(JNIEnv* env, jclass /*clazz*/) {
+    return utf8_to_jni_string(env, g_i18n.get_stats_json());
 }
 
 } // extern "C"

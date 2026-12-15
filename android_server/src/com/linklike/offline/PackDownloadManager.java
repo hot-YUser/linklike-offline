@@ -216,6 +216,7 @@ public final class PackDownloadManager {
 
     private final AssetRouteHandler assets;
     private final ConfigStore config;
+    private final I18nManager i18n;
     private final File downloadDir;
     private final File legacyExtDir;
 
@@ -236,14 +237,19 @@ public final class PackDownloadManager {
     private volatile long sessionGeneration = 0L;
     private int openingPacksCount = 0;
 
-    public PackDownloadManager(AssetRouteHandler assets, ConfigStore config) {
+    public PackDownloadManager(AssetRouteHandler assets, ConfigStore config, I18nManager i18n) {
         this.assets = assets;
         this.config = config;
+        this.i18n = i18n;
         this.downloadDir = assets.getPrivatePacksDir();
         this.legacyExtDir = assets.getExternalPacksDir();
         if (this.downloadDir != null && !this.downloadDir.exists()) {
             this.downloadDir.mkdirs();
         }
+    }
+
+    private String tr(String key, Object... args) {
+        return i18n != null ? i18n.t(key, args) : key;
     }
 
     private boolean isBusyLocked() {
@@ -465,7 +471,7 @@ public final class PackDownloadManager {
                 ActivePackJob opened = null;
                 String openErr = null;
                 try {
-                    if (downloadDir == null) throw new Exception("找不到可用的本機儲存目錄");
+                    if (downloadDir == null) throw new Exception(tr("asset.err_download_dir"));
                     if (!downloadDir.exists()) downloadDir.mkdirs();
                     List<String> mirrors = assets.getEffectiveMirrors();
                     if (!mirrors.isEmpty()) {
@@ -563,7 +569,7 @@ public final class PackDownloadManager {
             AssetRouteHandler.RemoteStream rs = assets.openRemoteRangeStream(job.pm, start, end, 10000);
             if (rs == null) {
                 failReason = assets.getLastRemoteError();
-                if (failReason == null || failReason.isEmpty()) failReason = "遠端連線逾時";
+                if (failReason == null || failReason.isEmpty()) failReason = tr("asset.err_timeout");
                 if (attempt >= 2) {
                     for (String m : assets.getEffectiveMirrors()) assets.invalidateDirectUrl(job.pm, m);
                 }
@@ -590,7 +596,7 @@ public final class PackDownloadManager {
                     int toRead = (int) Math.min(readBuf.length, rem);
                     int r = rs.input.read(readBuf, 0, toRead);
                     if (r <= 0) {
-                        throw new Exception("分塊串流中斷 (chunk " + idx + ")");
+                        throw new Exception(tr("asset.err_stream_break", idx));
                     }
                     rem -= r;
                     chunkRecorded += r;
@@ -604,7 +610,7 @@ public final class PackDownloadManager {
                         if (elapsed > STRAGGLER_GRACE_MS) {
                             long chunkBps = (chunkRecorded * 1000L) / elapsed;
                             if (chunkBps < STRAGGLER_MIN_BPS && speedMeter.getBytesPerSecond() > 1_200_000.0) {
-                                throw new Exception("慢連線熔斷重試 (chunk " + idx + ")");
+                                throw new Exception(tr("asset.err_slow_retry", idx));
                             }
                         }
                     }
@@ -673,7 +679,7 @@ public final class PackDownloadManager {
             if (!job.failed) {
                 job.failed = true;
                 job.state = "failed";
-                job.error = failReason.isEmpty() ? "下載逾時，請重試" : failReason;
+                job.error = failReason.isEmpty() ? tr("asset.err_timeout_retry") : failReason;
                 activeJobs.remove(job);
                 job.closeHandles();
                 packErrors.put(job.pm.id, job.error);
@@ -684,12 +690,12 @@ public final class PackDownloadManager {
         }
     }
 
-    private static void writeFully(FileChannel ch, byte[] data, int len, long pos) throws Exception {
+    private void writeFully(FileChannel ch, byte[] data, int len, long pos) throws Exception {
         ByteBuffer bb = ByteBuffer.wrap(data, 0, len);
         long curPos = pos;
         while (bb.hasRemaining()) {
             int w = ch.write(bb, curPos);
-            if (w <= 0) throw new Exception("磁碟寫入失敗");
+            if (w <= 0) throw new Exception(tr("asset.err_disk_write"));
             curPos += w;
         }
     }
@@ -715,12 +721,12 @@ public final class PackDownloadManager {
                 if (!job.pm.sha256.equalsIgnoreCase(sb.toString())) {
                     job.partFile.delete();
                     job.stateFile.delete();
-                    throw new Exception("SHA-256 校驗不符，已清除損毀暫存");
+                    throw new Exception(tr("asset.err_sha256"));
                 }
             }
             if (job.dstFile.exists()) job.dstFile.delete();
             if (!job.partFile.renameTo(job.dstFile)) {
-                throw new Exception("無法寫入最終檔案 " + job.dstFile.getName());
+                throw new Exception(tr("asset.err_move_final", job.dstFile.getName()));
             }
             if (job.stateFile.exists()) job.stateFile.delete();
             job.state = "done";
@@ -851,8 +857,8 @@ public final class PackDownloadManager {
                 po.put("id", pm.id);
                 po.put("filename", pm.filename);
                 po.put("group", pm.group);
-                po.put("group_label", pm.groupLabel);
-                po.put("title", pm.title);
+                po.put("group_label", i18n != null ? i18n.packGroupLabel(pm.group, pm.groupLabel) : pm.groupLabel);
+                po.put("title", i18n != null ? i18n.packTitle(pm) : pm.title);
                 po.put("core_recommended", pm.coreRecommended);
                 po.put("file_count", pm.fileCount);
                 po.put("size", pm.size);
@@ -871,7 +877,7 @@ public final class PackDownloadManager {
                 long d = Math.min(j.pm.size, Math.max(0L, j.liveDoneBytes.get()));
                 JSONObject o = new JSONObject();
                 o.put("id", j.pm.id);
-                o.put("title", j.pm.title);
+                o.put("title", i18n != null ? i18n.packTitle(j.pm) : j.pm.title);
                 o.put("filename", j.pm.filename);
                 o.put("state", "downloading");
                 o.put("done", d);
@@ -883,7 +889,7 @@ public final class PackDownloadManager {
                 long vd = Math.min(j.pm.size, Math.max(0L, j.verifyDoneBytes.get()));
                 JSONObject o = new JSONObject();
                 o.put("id", j.pm.id);
-                o.put("title", j.pm.title);
+                o.put("title", i18n != null ? i18n.packTitle(j.pm) : j.pm.title);
                 o.put("filename", j.pm.filename);
                 o.put("state", "verifying");
                 o.put("done", vd);

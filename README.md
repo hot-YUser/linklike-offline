@@ -1,6 +1,6 @@
-# Link! Like! Love Live! 真・最終離線全功能紀念版（v6.5.3）
+# Link! Like! Love Live! 真・最終離線全功能紀念版（v6.5.4）
 
-本專案以唯讀歸檔（`lovelive_archive`）為唯一來源，建置免 Root、完全脫離官方伺服器的單一終極離線 Android APK（`arm64-v8a`、`リンクラ` `v6.5.3`），內建 **30 個語意資源包多連線高速下載（對應共用資產 Release `v6.5-assets`）**、首次啟動離線控制台導覽與多模式本機離線切換，並提供雙包名選擇。
+本專案以唯讀歸檔（`lovelive_archive`）為唯一來源，建置免 Root、完全脫離官方伺服器的單一終極離線 Android APK（`arm64-v8a`、`リンクラ` `v6.5.4`），內建 **四語系系統翻譯（`ja` / `en` / `zh-CN` / `zh-TW`）**、**30 個語意資源包多連線高速下載（對應共用資產 Release `v6.5-assets`）**、首次啟動離線控制台導覽與多模式本機離線切換，並提供雙包名選擇。
 
 ## 套件版本選擇
 
@@ -8,11 +8,12 @@
 
 | 參數 | 輸出檔案 | 套件名（Package ID） | 內嵌本機埠 | 適用對象 |
 | :--- | :--- | :--- | :--- | :--- |
-| `--package main` | `out/linklike-v6.5.3-arm64.apk` | `com.oddno.lovelive` | `18492` | 直接以主包名安裝的使用者 |
-| `--package offline` | `out/linklike-v6.5.3-offline-arm64.apk` | `com.oddno.lovelive.offline` | `18493` | 欲保留手機既有官方版本、獨立並存安裝的使用者 |
+| `--package main` | `out/linklike-v6.5.4-arm64.apk` | `com.oddno.lovelive` | `18492` | 直接以主包名安裝的使用者 |
+| `--package offline` | `out/linklike-v6.5.4-offline-arm64.apk` | `com.oddno.lovelive.offline` | `18493` | 欲保留手機既有官方版本、獨立並存安裝的使用者 |
 
 ## 核心特色
 
+* **四語系系統文字切換與社群翻譯架構**：單一 APK 內建 `日本語 / English / 简体中文 / 繁體中文`，依系統語系自動切換，亦可在離線控制台隨時切換並即時反映於遊戲畫面。APK 內含雙引擎（`UnityEngine.UI.Text` ＋ `TextMeshPro`）開源補字字型與 Fallback 設定，零豆腐塊且完全不更動既有 `30.52 GiB` `v6.5-assets`。歡迎查閱 [翻譯貢獻指南](TRANSLATING.md) 與 [名詞規範](locales/glossary.md) 提交 PR。
 * **首次啟動引導＋多連線高速分塊下載器**：首次開啟若裝置尚無本機資源包，會主動彈出離線控制台導覽，提供「核心精選（7 包・5.63 GiB）」、「全部 30 包（30.52 GiB）」或「暫不下載先邊玩邊載」三種選擇。下載引擎採 **32 連線（最高可調 48）Work-Stealing 平行分塊（4 MiB 動態分塊＋慢連線自動熔斷重試＋512 KiB 緩衝直寫內部快閃記憶體＋背景獨立 SHA-256 校驗＋302 單飛轉址快取）**，同 `x.y` 版本共用 `v6.5-assets` 資產 Release，支援精準整批進度條、實時網速／剩餘時間估算與斷點續傳。
 * **30 個模組化語意資源包與內建離線下載器**：依官方資產結構自然劃分為「核心與介面」、「卡片與 3D」、「音樂與語音」、「影片與演出」四大類共 30 包（每包 144 MiB ～ 1.94 GiB）。可於遊戲內離線控制台一鍵下載「核心精選」、單獨下載特定模組，或下載完整 30.52 GiB 離線包，全程支援斷點續傳、SHA-256 校驗與多鏡像自動備援。
 * **單一融合紀念體驗**：保留官方最終版全套紀念內容（65 首 Home BGM 播放器、卡片鑑賞頁 MiniChara Spine、貼紙 `スクフェス` 分頁、製作名單與權利表記），同時完整還原營運時期全部互動機能（頂部 `Chapter RANK SS` 傳送門、`?` 快速手冊、首頁左上「初心者ミッション」、個人檔案雙頁 `フレンドカード設定` 助戰卡切換、成員粉絲等級 5 類細項與排行榜、完整 7 日登入獎勵流程）。
@@ -41,13 +42,13 @@
 
 ### 一般玩家安裝
 
-1. 前往 [Releases](https://github.com/hot-YUser/linklike-offline/releases/latest) 下載任一 APK（`linklike-v6.5.3-arm64.apk` 或獨立並存版 `linklike-v6.5.3-offline-arm64.apk`）。
+1. 前往 [Releases](https://github.com/hot-YUser/linklike-offline/releases/latest) 下載任一 APK（`linklike-v6.5.4-arm64.apk` 或獨立並存版 `linklike-v6.5.4-offline-arm64.apk`）。
 2. 安裝至 `arm64-v8a` Android 裝置並直接開啟，首次進入會主動彈出離線控制台，可立即以多連線高速下載核心精選／完整離線包，或關閉後直接邊玩邊載。
 3. 若想完整斷網離線，開啟遊戲內「離線控制台 → 語意資源包與離線下載」，依需求下載「核心精選」、指定分類或全部 30 包即可。
 
 ### 從原始歸檔自行建置
 
-需要 Python 3.9+（含 `sqlcipher3`、`UnityPy`）、Java 11+、Android SDK（`android.jar`、`d8.jar`、`zipalign`、`apksigner.jar`）、Android NDK r27+（編譯 `libv65hook.so`）與 `apktool.jar`。
+需要 Python 3.9+（含 `sqlcipher3`、`UnityPy`、`fonttools`）、Java 11+、Android SDK（`android.jar`、`d8.jar`、`zipalign`、`apksigner.jar`）、Android NDK r27+（編譯 `libv65hook.so`）與 `apktool.jar`。
 
 ```bash
 # 1. 建置雙包名 APK（內嵌語意索引與 SHA-256 清單）
@@ -71,12 +72,14 @@ python3 tools/verify_release.py \
 
 ## 目錄結構
 
-* `native_hook/`：零外部相依的 AArch64 原生 Inline Hook 模組（`arm64_hook.h`、`il2cpp_v600_addrs.h`、`v65_hook.cpp`），以 `-static-libstdc++` 靜態連結編譯為 `libv65hook.so`。
-* `android_server/`：內嵌 Java 本機 HTTP/1.1 伺服器、遠端 HTTP Range 路由（`AssetRouteHandler.java`）、斷點續傳分包下載器（`PackDownloadManager.java`）、JNI 橋接（`NativeBridge.java`）與原生 WebView 控制台（`OfflineConsoleActivity.java`）。
-* `tools/build_apk.py`：統一雙包名建置與內嵌語意索引封裝腳本。
+* `locales/`：四語系（`ja` / `en` / `zh-CN` / `zh-TW`）模組化 JSON 翻譯庫與術語規範（[TRANSLATING.md](TRANSLATING.md)）。
+* `native_hook/`：零外部相依的 AArch64 原生 Inline Hook 與即時翻譯查表模組（`arm64_hook.h`、`il2cpp_v600_addrs.h`、`v65_hook.cpp`、`v65_i18n.{h,cpp}`），以 `-static-libstdc++` 靜態連結編譯為 `libv65hook.so`。
+* `android_server/`：內嵌 Java 本機 HTTP/1.1 伺服器、四語系管理（`I18nManager.java`）、遠端 HTTP Range 路由（`AssetRouteHandler.java`）、斷點續傳分包下載器（`PackDownloadManager.java`）、JNI 橋接（`NativeBridge.java`）與原生 WebView 控制台（`OfflineConsoleActivity.java`）。
+* `tools/build_apk.py`：統一雙包名建置與內嵌語意索引、翻譯庫與補字字型封裝腳本。
 * `tools/pack_assets.py` / `tools/pack_manifest.json`：30 個語意資源包打包工具與公開校驗清單。
 * `tools/lan_asset_server.py`：區網零複製即時串流伺服器。
-* `tools/patch_unity_data.py`：修補 `data.unity3d` 的 26 處隱藏 UI 節點與 3 處底欄五鍵排序並執行 Round-Trip 校驗。
+* `tools/i18n_extract.py` / `tools/i18n_check.py` / `tools/i18n_pack.py`：翻譯基準萃取、CI 格式／標籤／佔位符校驗與執行期索引編譯腳本。
+* `tools/patch_unity_data.py`：修補 `data.unity3d` 的 26 處隱藏 UI 節點、3 處底欄五鍵排序與雙引擎開源 CJK 字型補齊（含 Round-Trip 校驗）。
 * `tools/gen_init_data.py`：生成公開零個資 SQLCipher 資料庫與含 54,507 筆 `AssetSizes` 的唯讀 `masterdata_ro.sqlite`。
 * `tools/patch_metadata.py`：改寫 `global-metadata.dat` 連線端點指向本機對應埠。
 * `tools/verify_release.py`：自動化回歸檢驗腳本（涵蓋 SQL／549 卡、API 契約、Zero-PII、靜態 `libv65hook.so` ELF 與 JNI 符號、內嵌語意索引與 `< 2 GiB` 分包校驗、`AssetSizes`、Unity 五鍵排序、簽章與 54,508 筆資產完整性）。

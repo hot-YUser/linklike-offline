@@ -88,6 +88,42 @@ public final class NativeBridge {
         }
     }
 
+    public static void reloadI18n(String lang, String exactPath, String patternPath, boolean collectMissing) {
+        if (!loaded) return;
+        try {
+            nativeReloadI18n(
+                lang != null ? lang : "ja",
+                exactPath != null ? exactPath : "",
+                patternPath != null ? patternPath : "",
+                collectMissing
+            );
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeReloadI18n error: " + t, t);
+        }
+    }
+
+    public static String exportMissingStringsJson() {
+        if (!loaded) return "{}";
+        try {
+            String res = nativeExportMissingJson();
+            return res != null ? res : "{}";
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeExportMissingJson error: " + t, t);
+            return "{}";
+        }
+    }
+
+    public static String getI18nStatsJson() {
+        if (!loaded) return "{}";
+        try {
+            String res = nativeGetI18nStats();
+            return res != null ? res : "{}";
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeGetI18nStats error: " + t, t);
+            return "{}";
+        }
+    }
+
     /** Called from libv65hook.so when user taps TitleMenu / SettingMenu / OFF-LINE badge. */
     public static void openOfflineConsole() {
         final Context ctx = appContext;
@@ -136,6 +172,17 @@ public final class NativeBridge {
     }
 
     private static native boolean nativeInit();
+
+    private static native void nativeReloadI18n(
+        String lang,
+        String exactPath,
+        String patternPath,
+        boolean collectMissing
+    );
+
+    private static native String nativeExportMissingJson();
+
+    private static native String nativeGetI18nStats();
 
     private static native void nativeUpdateConfig(
         boolean headerShowChapterRank,

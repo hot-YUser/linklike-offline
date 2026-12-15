@@ -39,7 +39,7 @@ SAVE_AND_RUNTIME_TABLES = {
     "card_progress", "shop_purchases", "present_box", "sqlite_master", "AssetSizes",
 }
 
-APP_VERSION = "6.5.3"
+APP_VERSION = "6.5.4"
 
 PACKAGE_SPECS = {
     "main": {
@@ -285,6 +285,16 @@ def check_apk(apk: str, pkg_key: str) -> list[str]:
             "assets/offline_init/variant.json",
             "assets/offline_init/assets.idx",
             "assets/offline_init/pack_manifest.json",
+            "assets/offline_init/locales/console_ja.json",
+            "assets/offline_init/locales/console_en.json",
+            "assets/offline_init/locales/console_zh-CN.json",
+            "assets/offline_init/locales/console_zh-TW.json",
+            "assets/offline_init/locales/game_en_exact.tsv",
+            "assets/offline_init/locales/game_en_patterns.tsv",
+            "assets/offline_init/locales/game_zh-CN_exact.tsv",
+            "assets/offline_init/locales/game_zh-CN_patterns.tsv",
+            "assets/offline_init/locales/game_zh-TW_exact.tsv",
+            "assets/offline_init/locales/game_zh-TW_patterns.tsv",
         ):
             if req not in names:
                 errors.append(f"[{pkg_key}] APK missing required entry: {req}")
@@ -332,7 +342,13 @@ def check_apk(apk: str, pkg_key: str) -> list[str]:
             hook_so = zf.read("lib/arm64-v8a/libv65hook.so")
             if not (hook_so[:4] == b"\x7fELF" and hook_so[4] == 2 and hook_so[18:20] == b"\xb7\x00"):
                 errors.append(f"[{pkg_key}] libv65hook.so is not a valid AArch64 ELF64 binary")
-            for sym in (b"Java_com_linklike_offline_NativeBridge_nativeInit", b"Java_com_linklike_offline_NativeBridge_nativeUpdateConfig"):
+            for sym in (
+                b"Java_com_linklike_offline_NativeBridge_nativeInit",
+                b"Java_com_linklike_offline_NativeBridge_nativeUpdateConfig",
+                b"Java_com_linklike_offline_NativeBridge_nativeReloadI18n",
+                b"Java_com_linklike_offline_NativeBridge_nativeExportMissingJson",
+                b"Java_com_linklike_offline_NativeBridge_nativeGetI18nStats",
+            ):
                 if sym not in hook_so:
                     errors.append(f"[{pkg_key}] libv65hook.so missing JNI export {sym.decode()}")
             if b"libc++_shared.so" in hook_so:
@@ -391,6 +407,17 @@ def check_apk(apk: str, pkg_key: str) -> list[str]:
             launcher_go = af.objects[4933].read()
             if not bool(launcher_go.m_IsActive):
                 errors.append(f"[{pkg_key}] ui_footer_launcherbtn not active in data.unity3d")
+            # Verify CJK font subsetting, UI.Text m_FallbackFonts & TMP_Settings fallbackFontAssets
+            font_1193 = af.objects[1193].read_typetree()
+            if len(font_1193.get("m_FontData", b"")) < 5_000_000:
+                errors.append(f"[{pkg_key}] Font pid=1193 m_FontData too small: {len(font_1193.get('m_FontData', b''))}")
+            for fb_pid in (1188, 1197, 1194, 1196, 1190, 1192, 1200):
+                fbs = [fb.get("m_PathID") for fb in af.objects[fb_pid].read_typetree().get("m_FallbackFonts", [])]
+                if 1193 not in fbs:
+                    errors.append(f"[{pkg_key}] Font pid={fb_pid} missing m_FallbackFonts pid=1193: {fbs}")
+            ts_raw = bytes(af.objects[101839].get_raw_data())
+            if len(ts_raw) != 284 or struct.unpack_from("<Iiq", ts_raw, 0x98) != (1, 0, 101845):
+                errors.append(f"[{pkg_key}] TMP_Settings fallback check failed: len={len(ts_raw)}")
         except ImportError:
             pass
 
