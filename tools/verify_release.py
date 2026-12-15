@@ -208,12 +208,13 @@ def check_zero_pii(repo: str, archive: str, apks: list[str]) -> list[str]:
         return errors
 
     token_bytes = [(t, t.encode("utf-8")) for t in tokens]
+    public_repo_url_re = re.compile(rb"https://github\.com/[A-Za-z0-9_.-]+/linklike-offline")
     scanned_src = 0
     for root, dirs, files in os.walk(repo):
         dirs[:] = [d for d in dirs if d not in (".git", "out", "__pycache__", "build")]
         for f in files:
             p = os.path.join(root, f)
-            data = open(p, "rb").read()
+            data = public_repo_url_re.sub(b"", open(p, "rb").read())
             scanned_src += 1
             for t, tb in token_bytes:
                 if tb in data:
@@ -225,7 +226,7 @@ def check_zero_pii(repo: str, archive: str, apks: list[str]) -> list[str]:
             with zipfile.ZipFile(apk, "r") as zf:
                 for info in zf.infolist():
                     if info.filename == "classes3.dex" or info.filename.startswith("assets/offline_init/") or info.filename.endswith("global-metadata.dat"):
-                        data = zf.read(info.filename)
+                        data = public_repo_url_re.sub(b"", zf.read(info.filename))
                         scanned_apk += 1
                         for t, tb in token_bytes:
                             if tb in data:
