@@ -28,8 +28,8 @@ import zipfile
 from pathlib import Path
 
 APP_LABEL = "リンクラ"
-APP_VERSION = "6.5.0"
-VERSION_CODE = "116500"
+APP_VERSION = "6.5.1"
+VERSION_CODE = "116501"
 
 
 def _detect_sdk_root() -> Path:
@@ -585,12 +585,12 @@ PACKAGE_TARGETS = {
     "main": {
         "package_id": "com.oddno.lovelive",
         "port": 18492,
-        "out_name": "linklike-v6.5.0-arm64.apk",
+        "out_name": f"linklike-v{APP_VERSION}-arm64.apk",
     },
     "offline": {
         "package_id": "com.oddno.lovelive.offline",
         "port": 18493,
-        "out_name": "linklike-v6.5.0-offline-arm64.apk",
+        "out_name": f"linklike-v{APP_VERSION}-offline-arm64.apk",
     },
 }
 
@@ -673,6 +673,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=None, help="Override embedded HTTP server port")
     ap.add_argument("--out", default=None, help="Output APK path (single target only)")
     ap.add_argument("--skip-data-gen", action="store_true")
+    ap.add_argument("--pack-meta-dir", default=None, help="Directory with prebuilt assets.idx + pack_manifest.json (with SHA-256)")
     ap.add_argument("--fast", action="store_true", help="Reuse cached metadata/unity/res & fast zip compression")
     ap.add_argument("--debug-unity-logs", action="store_true", help="DEV ONLY: keep UnityEngine.Logger.logEnabled=true")
     args = ap.parse_args()
@@ -692,6 +693,25 @@ def main() -> int:
             "--out-dir", str(offline_init),
             "--catalog-mode", "ondemand",
         ])
+
+    # 1b. Embed semantic pack index (assets.idx + pack_manifest.json) for zero-wait remote Range streaming
+    if args.pack_meta_dir:
+        pm_dir = Path(args.pack_meta_dir)
+        shutil.copyfile(pm_dir / "assets.idx", offline_init / "assets.idx")
+        shutil.copyfile(pm_dir / "pack_manifest.json", offline_init / "pack_manifest.json")
+        print(f"[OK] Embedded prebuilt semantic pack index from {pm_dir}")
+    else:
+        idx_cmd = [
+            "python3",
+            str(proj / "tools" / "pack_assets.py"),
+            "--archive", str(archive),
+            "index-only",
+            "--out-dir", str(offline_init),
+        ]
+        repo_manifest = proj / "tools" / "pack_manifest.json"
+        if repo_manifest.is_file():
+            idx_cmd += ["--from-manifest", str(repo_manifest)]
+        run(idx_cmd)
 
     # 2. Patch Unity data.unity3d once (shared across both package IDs)
     patched_unity_data = FAST_TMP / "data_v650.unity3d"

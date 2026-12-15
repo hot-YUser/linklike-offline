@@ -42,18 +42,21 @@ public final class LocalHttpServer {
     private final ConfigStore config;
     private final SaveStore store;
     private final AssetRouteHandler assets;
+    private final PackDownloadManager packDownloader;
     private final M1ApiHandler api;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Deque<String> recentLogs = new ArrayDeque<>();
     private volatile boolean running;
     private ServerSocket serverSocket;
 
-    public LocalHttpServer(Context ctx, int port, ConfigStore config, SaveStore store, AssetRouteHandler assets, M1ApiHandler api) {
+    public LocalHttpServer(Context ctx, int port, ConfigStore config, SaveStore store,
+                           AssetRouteHandler assets, PackDownloadManager packDownloader, M1ApiHandler api) {
         this.ctx = ctx;
         this.port = port;
         this.config = config;
         this.store = store;
         this.assets = assets;
+        this.packDownloader = packDownloader;
         this.api = api;
     }
 
@@ -238,6 +241,53 @@ public final class LocalHttpServer {
                     if (!keepAlive) return;
                     continue;
                 }
+                if (path.equals("/_offline/packs_status")) {
+                    writeResponse(out, 200, "application/json; charset=utf-8",
+                        packDownloader.buildPacksStatusJson().toString().getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/pack_download") && "POST".equalsIgnoreCase(method)) {
+                    Map<String, String> f = parseForm(query + "&" + new String(bodyBytes, StandardCharsets.UTF_8));
+                    boolean ok = false;
+                    int added = 0;
+                    if (f.containsKey("group") && !f.get("group").isEmpty()) {
+                        added = packDownloader.enqueueGroup(f.get("group"));
+                        ok = true;
+                        addLog("Queued pack group=" + f.get("group") + " (" + added + " packs)");
+                    } else if (f.containsKey("id")) {
+                        try {
+                            int id = Integer.parseInt(f.get("id"));
+                            ok = packDownloader.enqueuePack(id);
+                            if (ok) { added = 1; addLog("Queued pack id=" + id); }
+                        } catch (Exception ignored) {}
+                    }
+                    String resp = "{\"ok\":" + ok + ",\"added\":" + added + "}";
+                    writeResponse(out, 200, "application/json; charset=utf-8", resp.getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/pack_cancel") && "POST".equalsIgnoreCase(method)) {
+                    packDownloader.cancelAll();
+                    addLog("Cancelled pack download queue");
+                    writeResponse(out, 200, "application/json; charset=utf-8", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/pack_delete") && "POST".equalsIgnoreCase(method)) {
+                    Map<String, String> f = parseForm(query + "&" + new String(bodyBytes, StandardCharsets.UTF_8));
+                    boolean ok = false;
+                    if (f.containsKey("id")) {
+                        try {
+                            int id = Integer.parseInt(f.get("id"));
+                            ok = packDownloader.deleteLocalPack(id);
+                            addLog("Deleted local pack id=" + id + " ok=" + ok);
+                        } catch (Exception ignored) {}
+                    }
+                    writeResponse(out, 200, "application/json; charset=utf-8", ("{\"ok\":" + ok + "}").getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
                 if (path.equals("/_offline/logs")) {
                     JSONArray arr = new JSONArray();
                     synchronized (recentLogs) {
@@ -282,6 +332,12 @@ public final class LocalHttpServer {
         h.put("hooks_active", NativeBridge.isHooked());
         h.put("asset_mode", config.assetMode);
         h.put("asset_status", assets.getStatusSummary());
+        h.put("remote_auto_download", config.remoteAutoDownload);
+        h.put("remote_mirrors", config.remoteMirrors);
+        h.put("remote_hits", assets.getRemoteHitCount());
+        h.put("remote_bytes", assets.getRemoteBytesDownloaded());
+        h.put("installed_semantic_packs", assets.countInstalledSemanticPacks());
+        h.put("total_semantic_packs", assets.getSemanticPacks().length);
 
         h.put("unlock_all", config.unlockAll);
         h.put("max_all_levels", config.maxAllLevels);
@@ -364,6 +420,7 @@ public final class LocalHttpServer {
         if (f.containsKey("lanUrl")) config.lanUrl = f.get("lanUrl");
         if (f.containsKey("llpackDir")) config.llpackDir = f.get("llpackDir");
         if (f.containsKey("rawDir")) config.rawDir = f.get("rawDir");
+        if (f.containsKey("remoteMirrors")) config.remoteMirrors = f.get("remoteMirrors");
         if (f.containsKey("homeBgmMode")) config.homeBgmMode = f.get("homeBgmMode");
         if (f.containsKey("timeMode")) {
             config.timeMode = f.get("timeMode");
@@ -407,6 +464,7 @@ public final class LocalHttpServer {
             config.titleShowImportantNotice = f.containsKey("titleShowImportantNotice");
             config.titleShowRefundInfo = f.containsKey("titleShowRefundInfo");
             config.titleShowLegacyOnlineButtons = f.containsKey("titleShowLegacyOnlineButtons");
+            config.remoteAutoDownload = f.containsKey("remoteAutoDownload");
 
             if (f.containsKey("unlockAll")) config.unlockAll = parseBool(f.get("unlockAll"));
             if (f.containsKey("gachaAllBanners") && !f.containsKey("gachaFilter")) {
@@ -439,12 +497,14 @@ public final class LocalHttpServer {
             if (f.containsKey("titleShowImportantNotice")) config.titleShowImportantNotice = parseBool(f.get("titleShowImportantNotice"));
             if (f.containsKey("titleShowRefundInfo")) config.titleShowRefundInfo = parseBool(f.get("titleShowRefundInfo"));
             if (f.containsKey("titleShowLegacyOnlineButtons")) config.titleShowLegacyOnlineButtons = parseBool(f.get("titleShowLegacyOnlineButtons"));
+            if (f.containsKey("remoteAutoDownload")) config.remoteAutoDownload = parseBool(f.get("remoteAutoDownload"));
         }
 
         if (config.unlockAll != prevUnlock || config.maxAllLevels != prevMaxLvl) {
             api.invalidateCardCache();
         }
         config.save();
+        assets.clearRedirectCache();
         assets.reloadPackIndex();
         addLog("Saved v6.5 config & synced native hooks");
     }
@@ -504,8 +564,9 @@ public final class LocalHttpServer {
 
     private String renderUiHtml(boolean savedBanner, String importState) {
         boolean hookOk = NativeBridge.isHooked();
-        boolean packOk = assets.getStatusSummary().startsWith("llpack active");
-        StringBuilder sb = new StringBuilder(8192);
+        String assetSum = assets.getStatusSummary();
+        boolean packOk = assetSum.startsWith("llpack active") || assetSum.contains("雲端邊玩邊載") || assetSum.startsWith("LAN active");
+        StringBuilder sb = new StringBuilder(12288);
         sb.append("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>")
           .append("<title>リンクラ v6.5 離線控制台</title>")
           .append("<style>")
@@ -514,9 +575,9 @@ public final class LocalHttpServer {
           .append(".b-ok{background:#dcfce7;color:#166534;border:1px solid #bbf7d0}")
           .append(".b-err{background:#fee2e2;color:#991b1b;border:1px solid #fecaca}")
           .append(".card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px}")
-          .append("h3{margin:0 0 12px;font-size:15px;color:#0f172a;display:flex;align-items:center;justify-content:space-between}")
+          .append("h3{margin:0 0 12px;font-size:15px;color:#0f172a;display:flex;align-items:center;justify-content:space-between;gap:8px}")
           .append(".pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:700}")
-          .append(".p-green{background:#dcfce7;color:#15803d}.p-amber{background:#fef3c7;color:#b45309}.p-red{background:#fee2e2;color:#b91c1c}")
+          .append(".p-green{background:#dcfce7;color:#15803d}.p-amber{background:#fef3c7;color:#b45309}.p-red{background:#fee2e2;color:#b91c1c}.p-slate{background:#e2e8f0;color:#475569}")
           .append(".meta{font-size:13px;color:#475569;line-height:1.7}")
           .append(".grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}")
           .append(".stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px;text-align:center}")
@@ -528,10 +589,17 @@ public final class LocalHttpServer {
           .append(".sl:before{content:'';position:absolute;height:18px;width:18px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s}")
           .append(".sw input:checked+.sl{background:#2563eb}.sw input:checked+.sl:before{transform:translateX(20px)}")
           .append("label.fl{display:block;font-size:13px;font-weight:600;color:#334155;margin-top:10px}")
-          .append("input[type=text],input[type=file],input[type=datetime-local],select{width:100%;padding:9px 10px;margin-top:4px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;color:#0f172a}")
-          .append(".btnrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}")
+          .append("input[type=text],input[type=file],input[type=datetime-local],select,textarea{width:100%;padding:9px 10px;margin-top:4px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;color:#0f172a;font-family:inherit}")
+          .append(".btnrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}")
           .append("button,.btn{display:inline-block;padding:10px 16px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;text-decoration:none;font-size:14px}")
+          .append(".btn-sm{padding:5px 11px;font-size:12px;border-radius:6px}")
           .append(".btn-ok{background:#16a34a}.btn-warn{background:#d97706}.btn-danger{background:#dc2626}.btn-ghost{background:#e2e8f0;color:#1e293b}")
+          .append(".pbar{width:100%;height:8px;background:#e2e8f0;border-radius:99px;overflow:hidden;margin:8px 0}")
+          .append(".pbar-in{height:100%;background:#2563eb;width:0;transition:width .3s}")
+          .append("details.pkgrp{border:1px solid #e2e8f0;border-radius:10px;margin-top:8px;overflow:hidden}")
+          .append("details.pkgrp summary{padding:10px 12px;background:#f8fafc;font-size:13px;font-weight:700;cursor:pointer;display:flex;justify-content:space-between;align-items:center;list-style:none}")
+          .append(".pkrow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-top:1px solid #f1f5f9;font-size:13px}")
+          .append(".pkinfo{min-width:0;flex:1}.pktitle{font-weight:600;color:#0f172a}.pksub{font-size:11px;color:#64748b;margin-top:2px}")
           .append("pre{background:#1e293b;color:#e2e8f0;padding:10px;border-radius:8px;overflow:auto;max-height:240px;font-size:11px;margin:8px 0 0}")
           .append("</style></head><body>");
 
@@ -552,6 +620,21 @@ public final class LocalHttpServer {
           .append("<div class=stat><span>轉蛋紀錄</span><b>").append(store.countSaveTable("gacha_history")).append("</b></div>")
           .append("<div class=stat><span>舞台過關</span><b>").append(store.countSaveTable("quest_clears")).append("</b></div>")
           .append("</div></div>");
+
+        // 1b. Semantic Pack Manager Card (Zero-permission App-private resumable download + on-demand streaming)
+        sb.append("<div class=card id=packMgrCard><h3><span>語意資源包與離線下載</span><span class='pill p-slate' id=pmBadge>載入中</span></h3>")
+          .append("<div class=meta id=pmSummary>預設透過遠端鏡像按需邊玩邊載並自動快取，也可依分類將語意包完整預載至本機。</div>")
+          .append("<div id=pmActive style='display:none;margin-top:10px;padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px'>")
+          .append("<div style='display:flex;justify-content:space-between;font-size:13px;font-weight:600'><span id=pmActName></span><span id=pmActPct></span></div>")
+          .append("<div class=pbar><div class=pbar-in id=pmActBar></div></div>")
+          .append("<div style='display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#475569'><span id=pmActMeta></span>")
+          .append("<button type=button class='btn-sm btn-danger' onclick='cancelPackDl()'>暫停下載</button></div></div>")
+          .append("<div id=pmErr class='banner b-err' style='display:none;margin-top:10px;margin-bottom:0'></div>")
+          .append("<div class=btnrow>")
+          .append("<button type=button class='btn-sm btn-ok' onclick=\"dlGroup('core_rec')\">下載核心精選</button>")
+          .append("<button type=button class='btn-sm' onclick=\"dlGroup('all')\">下載全部 30 包 (30.5 GiB)</button>")
+          .append("<button type=button class='btn-sm btn-ghost' id=permBtn style='display:none' onclick='openPerm()'>開啟共用目錄權限</button>")
+          .append("</div><div id=pmGroups></div></div>");
 
         // 2. Main Unified Switch Form
         sb.append("<form method=POST action='/_offline/config'><input type=hidden name=form_section value=v65_all>");
@@ -623,11 +706,15 @@ public final class LocalHttpServer {
           .append("</div>");
 
         sb.append("<div class=card><h3><span>資源路由設定</span></h3>")
+          .append(toggleRow("remoteAutoDownload", "啟用雲端按需自動下載（免預載直接邊玩邊載）", config.remoteAutoDownload))
+          .append("<label class=fl>遠端資源鏡像清單（每行一個網址，依序自動備援）</label><textarea name=remoteMirrors rows=2>")
+          .append(escapeHtml(config.remoteMirrors)).append("</textarea>")
           .append("<label class=fl>資源模式</label><select name=assetMode>")
-          .append(opt("auto", "自動（.llpack → 區網 → 散檔）", config.assetMode))
-          .append(opt("llpack", "分捲封裝 (.llpack)", config.assetMode))
-          .append(opt("lan", "區網資產伺服器", config.assetMode))
-          .append(opt("dir", "本機散檔目錄", config.assetMode))
+          .append(opt("auto", "自動（本機資源包 → 區網 → 雲端邊玩邊載）", config.assetMode))
+          .append(opt("remote", "僅雲端語意包邊玩邊載", config.assetMode))
+          .append(opt("llpack", "僅本機分捲封裝 (.llpack)", config.assetMode))
+          .append(opt("lan", "僅區網資產伺服器", config.assetMode))
+          .append(opt("dir", "僅本機散檔目錄", config.assetMode))
           .append("</select>")
           .append("<label class=fl>.llpack 封裝目錄</label><input type=text name=llpackDir value='").append(escapeHtml(config.llpackDir)).append("'>")
           .append("<label class=fl>區網資產伺服器 URL</label><input type=text name=lanUrl value='").append(escapeHtml(config.lanUrl)).append("' placeholder='http://192.168.1.10:18494'>")
@@ -660,6 +747,44 @@ public final class LocalHttpServer {
           .append("function toggleCustomTime(){var s=document.getElementById('timeMode');var w=document.getElementById('customTimeWrap');if(s&&w)w.style.display=(s.value==='custom'?'block':'none');}")
           .append("var G_ALL=[];(function(){var sel=document.getElementById('gachaPinSelect');if(!sel)return;for(var i=1;i<sel.options.length;i++){G_ALL.push([sel.options[i].value,sel.options[i].text]);}})();")
           .append("function filterGacha(){var q=(document.getElementById('gachaSearch').value||'').trim().toLowerCase();var sel=document.getElementById('gachaPinSelect');if(!sel)return;var cur=sel.value;sel.options.length=1;var hits=0;for(var i=0;i<G_ALL.length;i++){if(q===''||G_ALL[i][1].toLowerCase().indexOf(q)>=0){var o=document.createElement('option');o.value=G_ALL[i][0];o.text=G_ALL[i][1];if(o.value===cur)o.selected=true;sel.add(o);hits++;}}if(q!==''&&hits===1)sel.selectedIndex=1;}")
+          .append("function fmtSz(b){if(b>=1073741824)return (b/1073741824).toFixed(2)+' GiB';return (b/1048576).toFixed(1)+' MiB';}")
+          .append("function openPerm(){if(window.AndroidConsole)AndroidConsole.openAllFilesPermission();}")
+          .append("var PM_OPEN={},PM_TIMER=null;")
+          .append("function dlPack(id){fetch('/_offline/pack_download?id='+id,{method:'POST'}).then(function(){refreshPacks();});}")
+          .append("function dlGroup(g){fetch('/_offline/pack_download?group='+encodeURIComponent(g),{method:'POST'}).then(function(){refreshPacks();});}")
+          .append("function cancelPackDl(){fetch('/_offline/pack_cancel',{method:'POST'}).then(function(){refreshPacks();});}")
+          .append("function delPack(id){fetch('/_offline/pack_delete?id='+id,{method:'POST'}).then(function(){refreshPacks();});}")
+          .append("function renderPacks(d){")
+          .append("var b=document.getElementById('pmBadge'),s=document.getElementById('pmSummary'),act=document.getElementById('pmActive'),err=document.getElementById('pmErr'),gc=document.getElementById('pmGroups');")
+          .append("if(!d||!d.packs||!d.packs.length){if(b)b.textContent='無索引';return;}")
+          .append("b.textContent=d.installed_count+'/'+d.total_count+' 包本機離線';")
+          .append("b.className='pill '+(d.installed_count===d.total_count?'p-green':(d.active_state!=='idle'?'p-amber':'p-slate'));")
+          .append("s.textContent='已離線 '+fmtSz(d.installed_bytes)+' / '+fmtSz(d.total_bytes)+(d.remote_hits>0?' · 本次雲端載入 '+d.remote_hits+' 檔 ('+fmtSz(d.remote_bytes)+')':'');")
+          .append("if(d.last_error){err.style.display='block';err.textContent='下載異常：'+d.last_error;}else{err.style.display='none';}")
+          .append("if(d.active_state!=='idle'&&d.active_pack_id>=0){")
+          .append("var ap=d.packs[d.active_pack_id];act.style.display='block';")
+          .append("var pct=d.active_total>0?Math.min(100,Math.round(d.active_done*100/d.active_total)):0;")
+          .append("document.getElementById('pmActName').textContent=(d.active_state==='verifying'?'校驗 SHA-256：':'下載中：')+(ap?ap.title:d.active_pack_id);")
+          .append("document.getElementById('pmActPct').textContent=pct+'%';")
+          .append("document.getElementById('pmActBar').style.width=pct+'%';")
+          .append("var spd=d.active_speed_bps>0?(' · '+(d.active_speed_bps/1048576).toFixed(1)+' MB/s'):'';")
+          .append("document.getElementById('pmActMeta').textContent=fmtSz(d.active_done)+' / '+fmtSz(d.active_total)+spd+(d.queue_count>0?' · 佇列 '+d.queue_count+' 包':'');")
+          .append("}else{act.style.display='none';}")
+          .append("var order=['core','cards','audio','movie'],grps={};")
+          .append("for(var i=0;i<d.packs.length;i++){var p=d.packs[i];if(!grps[p.group])grps[p.group]={label:p.group_label,items:[],sz:0,ins:0};grps[p.group].items.push(p);grps[p.group].sz+=p.size;if(p.status==='installed')grps[p.group].ins++;}")
+          .append("var html='';for(var gi=0;gi<order.length;gi++){var gk=order[gi],g=grps[gk];if(!g)continue;")
+          .append("html+='<details class=pkgrp'+(PM_OPEN[gk]?' open':'')+' ontoggle=\"PM_OPEN[\\''+gk+'\\']=this.open\"><summary><span>'+g.label+'（'+g.ins+'/'+g.items.length+' · '+fmtSz(g.sz)+'）</span><button type=button class=\"btn-sm btn-ghost\" onclick=\"event.preventDefault();event.stopPropagation();dlGroup(\\''+gk+'\\')\">整組下載</button></summary>';")
+          .append("for(var j=0;j<g.items.length;j++){var p=g.items[j];var stBadge,actBtn;")
+          .append("if(p.status==='installed'){stBadge='<span class=\"pill p-green\">已離線</span>';actBtn=p.deletable?'<button type=button class=\"btn-sm btn-ghost\" onclick=\"delPack('+p.id+')\">移除</button>':'';}")
+          .append("else if(p.status==='downloading'||p.status==='verifying'){stBadge='<span class=\"pill p-amber\">'+(p.status==='verifying'?'校驗中':'下載中')+'</span>';actBtn='';}")
+          .append("else if(p.status==='queued'){stBadge='<span class=\"pill p-amber\">佇列中</span>';actBtn='';}")
+          .append("else if(p.status==='partial'){stBadge='<span class=\"pill p-amber\">續傳 '+Math.round(p.part_bytes*100/p.size)+'%</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">續傳</button>';}")
+          .append("else{stBadge='<span class=\"pill p-slate\">雲端按需</span>';actBtn='<button type=button class=\"btn-sm\" onclick=\"dlPack('+p.id+')\">下載</button>';}")
+          .append("html+='<div class=pkrow><div class=pkinfo><div class=pktitle>'+p.title+'</div><div class=pksub>'+p.filename+' · '+fmtSz(p.size)+' · '+p.file_count+' 檔'+(p.error?' · <b style=color:#b91c1c>'+p.error+'</b>':'')+'</div></div>'+stBadge+actBtn+'</div>';}")
+          .append("html+='</details>';}gc.innerHTML=html;")
+          .append("if(PM_TIMER){clearTimeout(PM_TIMER);PM_TIMER=null;}if(d.active_state!=='idle'||d.queue_count>0){PM_TIMER=setTimeout(refreshPacks,1200);}}")
+          .append("function refreshPacks(){fetch('/_offline/packs_status').then(function(r){return r.json();}).then(renderPacks).catch(function(){});}")
+          .append("(function(){if(window.AndroidConsole&&!AndroidConsole.hasAllFilesAccess()){var pb=document.getElementById('permBtn');if(pb)pb.style.display='inline-block';}refreshPacks();})();")
           .append("</script></body></html>");
         return sb.toString();
     }

@@ -7,7 +7,9 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 
@@ -16,23 +18,26 @@ public final class ConfigStore {
     public static final String RESOURCE_VERSION = "R2606100@MVUWvzmloZqHgjY6LMlGtcDXYQ==";
     public static final String SERVER_DATE_ISO = "2026-06-30T02:00:00Z";
     public static final String ENDLESS_DATE_ISO = "9999-12-30T14:59:59Z";
+    public static final String DEFAULT_REMOTE_MIRROR = "https://github.com/hot-YUser/linklike-offline/releases/download/v6.5.1-assets";
     private static final long DOTNET_EPOCH_TICKS = 621355968000000000L;
     private static final long FIXED_CLOSING_UTC_MS = 1782784800000L; // 2026-06-30T02:00:00Z (11:00 JST / 10:00 UTC+8)
-    private static final int CURRENT_CONFIG_VERSION = 2;
+    private static final int CURRENT_CONFIG_VERSION = 3;
 
     private final File configFile;
 
     // Build identity (read from assets/offline_init/variant.json)
     public volatile String variant = "v650";
     public volatile int serverPort = DEFAULT_PORT;
-    public volatile String appVersion = "6.5.0";
+    public volatile String appVersion = "6.5.1";
     public volatile String packageId = "com.oddno.lovelive";
 
     // Asset routing
-    public volatile String assetMode = "auto"; // auto | llpack | lan | dir
+    public volatile String assetMode = "auto"; // auto | llpack | lan | dir | remote
     public volatile String lanUrl = "";
     public volatile String llpackDir = "/sdcard/Download/LinkLikeOffline";
     public volatile String rawDir = "/sdcard/Download/LinkLikeOffline/D";
+    public volatile boolean remoteAutoDownload = true;
+    public volatile String remoteMirrors = DEFAULT_REMOTE_MIRROR;
 
     // Gameplay & archival mode
     public volatile boolean unlockAll = true;
@@ -84,6 +89,21 @@ public final class ConfigStore {
         if (variant != null && !variant.isEmpty()) this.variant = variant;
         if (port > 0) this.serverPort = port;
         if (appVersion != null && !appVersion.isEmpty()) this.appVersion = appVersion;
+    }
+
+    public List<String> getRemoteMirrorList() {
+        List<String> out = new ArrayList<>();
+        String raw = this.remoteMirrors;
+        if (raw != null && !raw.trim().isEmpty()) {
+            for (String line : raw.split("[\\r\\n]+")) {
+                String u = line.trim();
+                while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+                if (u.startsWith("http://") || u.startsWith("https://")) {
+                    out.add(u);
+                }
+            }
+        }
+        return out;
     }
 
     public void resetCustomTimeAnchor() {
@@ -140,9 +160,18 @@ public final class ConfigStore {
                 lanUrl = o.optString("lanUrl", "");
                 llpackDir = o.optString("llpackDir", "/sdcard/Download/LinkLikeOffline");
                 rawDir = o.optString("rawDir", "/sdcard/Download/LinkLikeOffline/D");
+                remoteAutoDownload = o.optBoolean("remoteAutoDownload", true);
+                remoteMirrors = o.optString("remoteMirrors", DEFAULT_REMOTE_MIRROR);
+                if (ver < 3) {
+                    if (remoteMirrors == null || remoteMirrors.trim().isEmpty()) {
+                        remoteMirrors = DEFAULT_REMOTE_MIRROR;
+                    }
+                    remoteAutoDownload = true;
+                    migrated = true;
+                }
                 unlockAll = o.optBoolean("unlockAll", true);
                 maxAllLevels = o.optBoolean("maxAllLevels", true);
-                if (ver < CURRENT_CONFIG_VERSION) {
+                if (ver < 2) {
                     // v6.5 rev2 default migration: show all 215 historical Gacha banners by default
                     gachaAllBanners = true;
                     gachaFilter = "all";
@@ -191,6 +220,8 @@ public final class ConfigStore {
             o.put("lanUrl", lanUrl);
             o.put("llpackDir", llpackDir);
             o.put("rawDir", rawDir);
+            o.put("remoteAutoDownload", remoteAutoDownload);
+            o.put("remoteMirrors", remoteMirrors);
             o.put("unlockAll", unlockAll);
             o.put("maxAllLevels", maxAllLevels);
             o.put("gachaAllBanners", !"latest20".equalsIgnoreCase(gachaFilter));

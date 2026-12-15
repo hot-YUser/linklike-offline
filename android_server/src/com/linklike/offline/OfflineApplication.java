@@ -59,7 +59,7 @@ public final class OfflineApplication extends Application {
 
         String variant = "v650";
         int serverPort = ConfigStore.DEFAULT_PORT;
-        String appVersion = "6.5.0";
+        String appVersion = "6.5.1";
         try {
             JSONObject vj = new JSONObject(readAssetText("offline_init/variant.json"));
             variant = vj.optString("variant", variant);
@@ -131,10 +131,11 @@ public final class OfflineApplication extends Application {
         ConfigStore config = new ConfigStore(this);
         config.applyVariantInfo(variant, serverPort, appVersion);
         SaveStore store = new SaveStore(this, masterRo);
-        AssetRouteHandler assetHandler = new AssetRouteHandler(config, extFiles);
+        AssetRouteHandler assetHandler = new AssetRouteHandler(this, config, extFiles);
+        PackDownloadManager packDownloader = new PackDownloadManager(assetHandler);
         M1ApiHandler apiHandler = new M1ApiHandler(store, config);
 
-        serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, apiHandler);
+        serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, packDownloader, apiHandler);
         serverInstance.start();
 
         // 5. Load libv65hook.so & install all v6.5 runtime hooks before Unity starts

@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -15,6 +16,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsetsController;
 import android.webkit.DownloadListener;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -97,6 +99,34 @@ public final class OfflineConsoleActivity extends Activity {
         ws.setDomStorageEnabled(true);
         ws.setAllowFileAccess(true);
         ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
+
+        webView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public boolean hasAllFilesAccess() {
+                return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+            }
+
+            @JavascriptInterface
+            public void openAllFilesPermission() {
+                runOnUiThread(() -> {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                        } else {
+                            Toast.makeText(OfflineConsoleActivity.this, "此 Android 版本無須額外開啟全部檔案權限", Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                        } catch (Exception ignored) {
+                            Toast.makeText(OfflineConsoleActivity.this, "請於系統設定手動開啟所有檔案存取權限", Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }, "AndroidConsole");
 
         webView.setWebViewClient(new WebViewClient());
         webView.setWebChromeClient(new WebChromeClient() {

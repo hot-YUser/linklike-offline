@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,14 +39,16 @@ SAVE_AND_RUNTIME_TABLES = {
     "card_progress", "shop_purchases", "present_box", "sqlite_master", "AssetSizes",
 }
 
+APP_VERSION = "6.5.1"
+
 PACKAGE_SPECS = {
     "main": {
-        "apk_name": "linklike-v6.5.0-arm64.apk",
+        "apk_name": f"linklike-v{APP_VERSION}-arm64.apk",
         "package_id": "com.oddno.lovelive",
         "port": 18492,
     },
     "offline": {
-        "apk_name": "linklike-v6.5.0-offline-arm64.apk",
+        "apk_name": f"linklike-v{APP_VERSION}-offline-arm64.apk",
         "package_id": "com.oddno.lovelive.offline",
         "port": 18493,
     },
@@ -155,16 +158,16 @@ def check_contracts(repo: str) -> list[str]:
         if f'"{r}"' not in combined:
             errors.append(f"Missing required route handler: {r}")
 
-    for req_java in ("NativeBridge.java", "OfflineConsoleActivity.java"):
+    for req_java in ("NativeBridge.java", "OfflineConsoleActivity.java", "PackDownloadManager.java"):
         if req_java not in all_java:
             errors.append(f"Missing v6.5 Java component: {req_java}")
 
     cs = all_java.get("ConfigStore.java", "")
-    for flag in ("hideRedBadges", "missionsDefaultCompleted", "headerShowChapterRank", "homeBgmMode", "showMovieDownloadSize"):
+    for flag in ("hideRedBadges", "missionsDefaultCompleted", "headerShowChapterRank", "homeBgmMode", "showMovieDownloadSize", "remoteAutoDownload", "remoteMirrors"):
         if flag not in cs:
             errors.append(f"ConfigStore.java missing v6.5 toggle: {flag}")
 
-    print(f"[CONTRACT] Verified 17 launcher_info keys, {len(required_routes)} routes, NativeBridge & OfflineConsoleActivity")
+    print(f"[CONTRACT] Verified 17 launcher_info keys, {len(required_routes)} routes, NativeBridge, OfflineConsoleActivity & PackDownloadManager")
     return errors
 
 
@@ -279,19 +282,49 @@ def check_apk(apk: str, pkg_key: str) -> list[str]:
             "assets/bin/Data/data.unity3d",
             "assets/offline_init/masterdata_ro.sqlite",
             "assets/offline_init/variant.json",
+            "assets/offline_init/assets.idx",
+            "assets/offline_init/pack_manifest.json",
         ):
             if req not in names:
                 errors.append(f"[{pkg_key}] APK missing required entry: {req}")
 
         if "assets/offline_init/variant.json" in names:
             vmeta = json.loads(zf.read("assets/offline_init/variant.json").decode("utf-8"))
-            if vmeta.get("variant") != "v650" or vmeta.get("app_version") != "6.5.0":
+            if vmeta.get("variant") != "v650" or vmeta.get("app_version") != APP_VERSION:
                 errors.append(f"[{pkg_key}] variant.json mismatch: {vmeta}")
             exp_port = vmeta.get("port", spec["port"])
             exp_pkg = vmeta.get("package_id", spec["package_id"])
         else:
             exp_port = spec["port"]
             exp_pkg = spec["package_id"]
+
+        # Verify embedded semantic pack index & manifest (<2 GiB per pack, sorted binary index)
+        if "assets/offline_init/assets.idx" in names and "assets/offline_init/pack_manifest.json" in names:
+            idx_raw = zf.read("assets/offline_init/assets.idx")
+            if len(idx_raw) < 16 or idx_raw[:8] != b"LLPKIDX1":
+                errors.append(f"[{pkg_key}] embedded assets.idx invalid header")
+            else:
+                cnt, vols = struct.unpack_from("<II", idx_raw, 8)
+                if cnt != 54508 or len(idx_raw) != 16 + cnt * 44:
+                    errors.append(f"[{pkg_key}] embedded assets.idx unexpected count/size: cnt={cnt}, len={len(idx_raw)}")
+                else:
+                    # Verify strictly ascending 26B keys for O(log N) binary search
+                    prev_k = b""
+                    for i in range(cnt):
+                        k = idx_raw[16 + i * 44 : 16 + i * 44 + 26]
+                        if k <= prev_k:
+                            errors.append(f"[{pkg_key}] embedded assets.idx not sorted at entry {i}")
+                            break
+                        prev_k = k
+            mf = json.loads(zf.read("assets/offline_init/pack_manifest.json").decode("utf-8"))
+            packs = mf.get("packs", [])
+            if len(packs) == 0 or sum(p.get("file_count", 0) for p in packs) != 54508:
+                errors.append(f"[{pkg_key}] pack_manifest.json pack count / file_count mismatch")
+            for p in packs:
+                if p.get("size", 0) >= 2 * 1024 * 1024 * 1024:
+                    errors.append(f"[{pkg_key}] semantic pack {p.get('filename')} >= 2 GiB")
+                if len(p.get("sha256", "")) != 64:
+                    errors.append(f"[{pkg_key}] semantic pack {p.get('filename')} missing 64-hex sha256")
 
         # Verify libv65hook.so is valid AArch64 ELF with JNI exports
         if "lib/arm64-v8a/libv65hook.so" in names:
@@ -338,9 +371,9 @@ def check_apk(apk: str, pkg_key: str) -> list[str]:
         if want_url not in meta:
             errors.append(f"[{pkg_key}] global-metadata.dat missing localhost endpoint {want_url.decode()}")
 
-        # Verify binary AndroidManifest.xml carries package_id, 6.5.0, and OfflineConsoleActivity
+        # Verify binary AndroidManifest.xml carries package_id, APP_VERSION, and OfflineConsoleActivity
         manifest_bin = zf.read("AndroidManifest.xml")
-        for marker in (exp_pkg, "6.5.0", "com.linklike.offline.OfflineConsoleActivity"):
+        for marker in (exp_pkg, APP_VERSION, "com.linklike.offline.OfflineConsoleActivity"):
             if marker.encode("utf-16le") not in manifest_bin and marker.encode("utf-8") not in manifest_bin:
                 errors.append(f"[{pkg_key}] AndroidManifest.xml missing marker: {marker}")
 
@@ -425,7 +458,7 @@ def main() -> int:
         for e in all_errors:
             print(f"  - {e}")
         return 1
-    print("\nALL v6.5.0 RELEASE CHECKS PASSED.")
+    print(f"\nALL v{APP_VERSION} RELEASE CHECKS PASSED.")
     return 0
 
 

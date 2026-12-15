@@ -1,6 +1,11 @@
 package com.linklike.offline;
 
+import android.content.Context;
+import android.content.res.AssetManager;
 import android.util.Log;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -15,29 +20,273 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Serves /android/{xx}/{name} and /raw/{xx}/{name} using three modes:
- *   Mode A (llpack): O(log N) binary search over assets.idx + RandomAccessFile on assets_XX.llpack
- *   Mode B (lan):    Streaming proxy to PC/NAS lan_asset_server.py
- *   Mode C/Dir:      Direct file read from public scattered D/{xx}/{name} directory (or native files/D)
+ * Unified multi-source asset router serving /android/{xx}/{name} and /raw/{xx}/{name}:
+ *   1. Local App cache (files/D/{xx}/{name})
+ *   2. Local semantic .llpack bundles (App-private offline_packs/ or public Download/LinkLikeOffline/)
+ *   3. Local legacy 8-volume .llpack bundles (assets.idx + assets_00..07.llpack)
+ *   4. Mode B: LAN static asset server (lan_asset_server.py)
+ *   5. Mode C: Scattered public rawDir
+ *   6. Mode R: On-demand Remote HTTP Range over semantic .llpack mirrors (zero-wait play-while-downloading)
  */
 public final class AssetRouteHandler {
     private static final String TAG = "LinkLikeAsset";
     private static final int ENTRY_SIZE = 44; // 26B name + 2B vol + 8B offset + 8B length
+    private static final long REDIRECT_TTL_MS = 25L * 60L * 1000L; // 25 min (GitHub signed CDN URL TTL is ~60 min)
+    private static final String USER_AGENT = "LinkLikeOffline/6.5.1";
 
+    public static final class PackMeta {
+        public final int id;
+        public final String filename;
+        public final String bucket;
+        public final String group;
+        public final String groupLabel;
+        public final String title;
+        public final boolean coreRecommended;
+        public final int fileCount;
+        public final long size;
+        public final String sha256;
+
+        public PackMeta(int id, String filename, String bucket, String group, String groupLabel,
+                        String title, boolean coreRecommended, int fileCount, long size, String sha256) {
+            this.id = id;
+            this.filename = filename;
+            this.bucket = bucket;
+            this.group = group;
+            this.groupLabel = groupLabel;
+            this.title = title;
+            this.coreRecommended = coreRecommended;
+            this.fileCount = fileCount;
+            this.size = size;
+            this.sha256 = sha256;
+        }
+    }
+
+    private static final class ResolvedUrl {
+        final String url;
+        final long expiresAtMs;
+
+        ResolvedUrl(String url, long expiresAtMs) {
+            this.url = url;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    public static final class RemoteStream implements AutoCloseable {
+        public final HttpURLConnection conn;
+        public final InputStream input;
+        public final long contentLength;
+        public final String mirrorUsed;
+
+        RemoteStream(HttpURLConnection conn, InputStream input, long contentLength, String mirrorUsed) {
+            this.conn = conn;
+            this.input = input;
+            this.contentLength = contentLength;
+            this.mirrorUsed = mirrorUsed;
+        }
+
+        @Override
+        public void close() {
+            try {
+                if (input != null) input.close();
+            } catch (Exception ignored) {
+            }
+            // Do NOT call conn.disconnect() on clean completion so HttpURLConnection pools the Keep-Alive TLS socket
+        }
+
+        public void abort() {
+            try {
+                if (input != null) input.close();
+            } catch (Exception ignored) {
+            }
+            try {
+                if (conn != null) conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private final Context ctx;
     private final ConfigStore config;
     private final File externalBaseDir;
+    private final File privatePacksDir;
 
-    private volatile byte[] idxBytes;
-    private volatile int idxCount;
-    private volatile File activePackDir;
+    // Embedded semantic index & manifest (loaded once from APK assets/offline_init/)
+    private byte[] embeddedIdxBytes;
+    private int embeddedIdxCount;
+    private PackMeta[] semanticPacks = new PackMeta[0];
+    private final List<String> manifestDefaultMirrors = new ArrayList<>();
+
+    // External legacy/custom pack index (backward compatibility with assets_00..07.llpack)
+    private volatile byte[] legacyIdxBytes;
+    private volatile int legacyIdxCount;
+    private volatile File legacyPackDir;
+    private volatile String[] legacyPackFilenames;
     private volatile long lastPackProbeMs = 0L;
 
-    public AssetRouteHandler(ConfigStore config, File externalBaseDir) {
+    // 302 redirect cache & telemetry
+    private final ConcurrentHashMap<String, ResolvedUrl> redirectCache = new ConcurrentHashMap<>();
+    private final AtomicLong remoteHitCount = new AtomicLong(0);
+    private final AtomicLong remoteBytesDownloaded = new AtomicLong(0);
+    private final AtomicLong remoteFailCount = new AtomicLong(0);
+    private volatile String lastRemoteError = "";
+
+    public AssetRouteHandler(Context ctx, ConfigStore config, File externalBaseDir) {
+        this.ctx = ctx;
         this.config = config;
         this.externalBaseDir = externalBaseDir;
+        this.privatePacksDir = externalBaseDir != null ? new File(externalBaseDir, "offline_packs") : null;
+        if (this.privatePacksDir != null && !this.privatePacksDir.exists()) {
+            this.privatePacksDir.mkdirs();
+        }
+        loadEmbeddedSemanticIndex();
         reloadPackIndex();
+    }
+
+    private void loadEmbeddedSemanticIndex() {
+        if (ctx == null) return;
+        AssetManager am = ctx.getAssets();
+        try {
+            byte[] idx = readAllAssetBytes(am, "offline_init/assets.idx");
+            if (idx.length >= 16 && "LLPKIDX1".equals(new String(idx, 0, 8, StandardCharsets.US_ASCII))) {
+                ByteBuffer bb = ByteBuffer.wrap(idx, 8, 8).order(ByteOrder.LITTLE_ENDIAN);
+                int count = bb.getInt();
+                int vols = bb.getInt();
+                if (16 + count * ENTRY_SIZE <= idx.length) {
+                    this.embeddedIdxBytes = idx;
+                    this.embeddedIdxCount = count;
+                    Log.i(TAG, "Loaded embedded semantic assets.idx (" + count + " entries, " + vols + " packs)");
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Embedded assets.idx not available: " + e.getMessage());
+        }
+        try {
+            String mfText = new String(readAllAssetBytes(am, "offline_init/pack_manifest.json"), StandardCharsets.UTF_8);
+            JSONObject mf = new JSONObject(mfText);
+            JSONArray dm = mf.optJSONArray("default_mirrors");
+            if (dm != null) {
+                for (int i = 0; i < dm.length(); i++) {
+                    String u = dm.optString(i, "").trim();
+                    while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+                    if (!u.isEmpty()) manifestDefaultMirrors.add(u);
+                }
+            }
+            JSONArray pa = mf.optJSONArray("packs");
+            if (pa != null) {
+                PackMeta[] arr = new PackMeta[pa.length()];
+                for (int i = 0; i < pa.length(); i++) {
+                    JSONObject o = pa.getJSONObject(i);
+                    int id = o.getInt("id");
+                    PackMeta pm = new PackMeta(
+                        id,
+                        o.getString("filename"),
+                        o.optString("bucket", ""),
+                        o.optString("group", "core"),
+                        o.optString("group_label", ""),
+                        o.optString("title", o.getString("filename")),
+                        o.optBoolean("core_recommended", false),
+                        o.optInt("file_count", 0),
+                        o.getLong("size"),
+                        o.optString("sha256", "")
+                    );
+                    if (id >= 0 && id < arr.length) arr[id] = pm;
+                }
+                this.semanticPacks = arr;
+                Log.i(TAG, "Loaded embedded pack_manifest.json (" + arr.length + " semantic packs)");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Embedded pack_manifest.json not available: " + e.getMessage());
+        }
+    }
+
+    private static byte[] readAllAssetBytes(AssetManager am, String path) throws IOException {
+        try (InputStream in = am.open(path);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream(65536)) {
+            byte[] buf = new byte[32768];
+            int r;
+            while ((r = in.read(buf)) > 0) baos.write(buf, 0, r);
+            return baos.toByteArray();
+        }
+    }
+
+    public PackMeta[] getSemanticPacks() {
+        return semanticPacks;
+    }
+
+    public File getPrivatePacksDir() {
+        return privatePacksDir;
+    }
+
+    public void clearRedirectCache() {
+        redirectCache.clear();
+    }
+
+    public long getRemoteHitCount() {
+        return remoteHitCount.get();
+    }
+
+    public long getRemoteBytesDownloaded() {
+        return remoteBytesDownloaded.get();
+    }
+
+    public String getLastRemoteError() {
+        return lastRemoteError;
+    }
+
+    public List<String> getEffectiveMirrors() {
+        List<String> list = config.getRemoteMirrorList();
+        if (!list.isEmpty()) return list;
+        if (!manifestDefaultMirrors.isEmpty()) return new ArrayList<>(manifestDefaultMirrors);
+        List<String> fallback = new ArrayList<>();
+        fallback.add(ConfigStore.DEFAULT_REMOTE_MIRROR);
+        return fallback;
+    }
+
+    public File findLocalSemanticPack(PackMeta p) {
+        if (p == null || p.filename == null || p.filename.isEmpty()) return null;
+        File[] dirs = new File[]{
+            privatePacksDir,
+            (config.llpackDir != null && !config.llpackDir.isEmpty()) ? new File(config.llpackDir) : null,
+            new File("/sdcard/Download/LinkLikeOffline"),
+            new File("/sdcard/LinkLikeOffline")
+        };
+        for (File d : dirs) {
+            if (d == null) continue;
+            File f = new File(d, p.filename);
+            if (f.isFile() && f.canRead() && f.length() == p.size) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    public int countInstalledSemanticPacks() {
+        int n = 0;
+        for (PackMeta p : semanticPacks) {
+            if (p != null && findLocalSemanticPack(p) != null) n++;
+        }
+        return n;
+    }
+
+    public long getInstalledSemanticBytes() {
+        long tot = 0L;
+        for (PackMeta p : semanticPacks) {
+            if (p != null && findLocalSemanticPack(p) != null) tot += p.size;
+        }
+        return tot;
+    }
+
+    public long getTotalSemanticBytes() {
+        long tot = 0L;
+        for (PackMeta p : semanticPacks) {
+            if (p != null) tot += p.size;
+        }
+        return tot;
     }
 
     public synchronized String reloadPackIndex() {
@@ -47,8 +296,8 @@ public final class AssetRouteHandler {
         }
         candidates.add(new File("/sdcard/Download/LinkLikeOffline"));
         candidates.add(new File("/sdcard/LinkLikeOffline"));
-        if (externalBaseDir != null) {
-            candidates.add(new File(externalBaseDir, "offline_packs"));
+        if (privatePacksDir != null) {
+            candidates.add(privatePacksDir);
         }
 
         for (File dir : candidates) {
@@ -68,10 +317,12 @@ public final class AssetRouteHandler {
                         int count = bb.getInt();
                         int vols = bb.getInt();
                         if (16 + count * ENTRY_SIZE <= data.length) {
-                            this.idxBytes = data;
-                            this.idxCount = count;
-                            this.activePackDir = dir;
-                            String msg = "Loaded assets.idx (" + count + " entries, " + vols + " vols) from " + dir;
+                            String[] fnMap = loadExternalManifestNames(dir, vols);
+                            this.legacyIdxBytes = data;
+                            this.legacyIdxCount = count;
+                            this.legacyPackDir = dir;
+                            this.legacyPackFilenames = fnMap;
+                            String msg = "Loaded local assets.idx (" + count + " entries, " + vols + " vols) from " + dir;
                             Log.i(TAG, msg);
                             return msg;
                         }
@@ -81,29 +332,70 @@ public final class AssetRouteHandler {
                 }
             }
         }
-        this.idxBytes = null;
-        this.idxCount = 0;
-        this.activePackDir = null;
+        this.legacyIdxBytes = null;
+        this.legacyIdxCount = 0;
+        this.legacyPackDir = null;
+        this.legacyPackFilenames = null;
         this.lastPackProbeMs = System.currentTimeMillis();
-        return "No assets.idx found";
+        return "No external assets.idx found";
+    }
+
+    private static String[] loadExternalManifestNames(File dir, int vols) {
+        File mfFile = new File(dir, "pack_manifest.json");
+        if (!mfFile.isFile() || !mfFile.canRead()) return null;
+        try (FileInputStream fis = new FileInputStream(mfFile)) {
+            byte[] buf = new byte[(int) mfFile.length()];
+            int off = 0;
+            while (off < buf.length) {
+                int r = fis.read(buf, off, buf.length - off);
+                if (r <= 0) break;
+                off += r;
+            }
+            JSONObject mf = new JSONObject(new String(buf, 0, off, StandardCharsets.UTF_8));
+            JSONArray arr = mf.optJSONArray("packs");
+            if (arr == null) return null;
+            String[] out = new String[Math.max(vols, arr.length())];
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                int id = o.optInt("id", i);
+                if (id >= 0 && id < out.length) out[id] = o.optString("filename", null);
+            }
+            return out;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public String getStatusSummary() {
-        if (idxBytes != null && activePackDir != null) {
-            return "llpack active: " + idxCount + " entries @ " + activePackDir.getAbsolutePath();
+        int totalPacks = semanticPacks.length;
+        int installedPacks = countInstalledSemanticPacks();
+        if (totalPacks > 0 && installedPacks == totalPacks) {
+            return "llpack active: " + installedPacks + "/" + totalPacks + " 語意包完整離線";
         }
-        if (config.lanUrl != null && !config.lanUrl.isEmpty()) {
+        if (legacyIdxBytes != null && legacyPackDir != null) {
+            return "llpack active: " + legacyIdxCount + " entries @ " + legacyPackDir.getAbsolutePath();
+        }
+        if (config.lanUrl != null && !config.lanUrl.isEmpty() && ("auto".equals(config.assetMode) || "lan".equals(config.assetMode))) {
             return "LAN active: " + config.lanUrl;
+        }
+        if (embeddedIdxBytes != null && totalPacks > 0 && config.remoteAutoDownload) {
+            String hits = remoteHitCount.get() > 0
+                ? String.format(Locale.US, " · 本次雲端載入 %d 檔 (%.1f MB)", remoteHitCount.get(), remoteBytesDownloaded.get() / (1024.0 * 1024.0))
+                : "";
+            if (installedPacks > 0) {
+                return "混合離線 (" + installedPacks + "/" + totalPacks + " 包本機 + 雲端邊玩邊載)" + hits;
+            }
+            return "雲端邊玩邊載就緒 (0/" + totalPacks + " 包本機)" + hits;
         }
         return "Native / no external pack loaded";
     }
 
     /**
      * Lazily materializes a single catalog asset into files/D/{xx}/{cacheName} from whichever
-     * active source (llpack / LAN / scattered rawDir) holds it, returning the absolute local path.
+     * active source (local semantic pack / legacy llpack / LAN / rawDir / remote HTTP Range) holds it.
      * Used by libv65hook.so to play historical Gacha .usm videos on-demand without preloading 4.26 GB.
      */
-    public synchronized String ensureCachedToDisk(String cacheName, int resourceType) {
+    public String ensureCachedToDisk(String cacheName, int resourceType) {
         if (cacheName == null || cacheName.length() < 4 || externalBaseDir == null) return "";
         String sub = cacheName.substring(0, 2);
         File dst = new File(externalBaseDir, "D/" + sub + "/" + cacheName);
@@ -113,15 +405,25 @@ public final class AssetRouteHandler {
 
         String mode = config.assetMode == null ? "auto" : config.assetMode;
 
-        // 1. Try Mode A (llpack)
+        // 1a. Try Local Semantic .llpack
+        long[] semLoc = findInIndex(embeddedIdxBytes, embeddedIdxCount, cacheName);
+        if (("auto".equals(mode) || "llpack".equals(mode)) && semLoc != null) {
+            PackMeta pm = getSemanticPack((int) semLoc[0]);
+            File localPack = findLocalSemanticPack(pm);
+            if (localPack != null && extractSliceToFile(localPack, semLoc[1], semLoc[2], dst)) {
+                return dst.getAbsolutePath();
+            }
+        }
+
+        // 1b. Try Local Legacy .llpack
         if ("auto".equals(mode) || "llpack".equals(mode)) {
-            if (idxBytes == null && System.currentTimeMillis() - lastPackProbeMs > 5000L) {
+            if (legacyIdxBytes == null && System.currentTimeMillis() - lastPackProbeMs > 5000L) {
                 reloadPackIndex();
             }
-            long[] loc = findInPack(cacheName);
-            if (loc != null && activePackDir != null) {
-                File volFile = new File(activePackDir, String.format("assets_%02d.llpack", (int) loc[0]));
-                if (volFile.isFile() && extractSliceToFile(volFile, loc[1], loc[2], dst)) {
+            long[] loc = findInIndex(legacyIdxBytes, legacyIdxCount, cacheName);
+            if (loc != null && legacyPackDir != null) {
+                File volFile = resolveLegacyVolFile((int) loc[0]);
+                if (volFile != null && volFile.isFile() && extractSliceToFile(volFile, loc[1], loc[2], dst)) {
                     return dst.getAbsolutePath();
                 }
             }
@@ -143,13 +445,74 @@ public final class AssetRouteHandler {
                 return dst.getAbsolutePath();
             }
         }
+
+        // 4. Try Mode R (Remote Semantic .llpack HTTP Range)
+        if (("auto".equals(mode) || "remote".equals(mode)) && config.remoteAutoDownload && semLoc != null) {
+            PackMeta pm = getSemanticPack((int) semLoc[0]);
+            if (pm != null && semLoc[2] > 0) {
+                if (downloadRemoteRangeToFile(pm, semLoc[1], semLoc[2], dst)) {
+                    return dst.getAbsolutePath();
+                }
+            }
+        }
         return "";
+    }
+
+    private PackMeta getSemanticPack(int id) {
+        if (id >= 0 && id < semanticPacks.length) return semanticPacks[id];
+        return null;
+    }
+
+    private File resolveLegacyVolFile(int volId) {
+        File dir = legacyPackDir;
+        if (dir == null) return null;
+        String[] map = legacyPackFilenames;
+        if (map != null && volId >= 0 && volId < map.length && map[volId] != null) {
+            return new File(dir, map[volId]);
+        }
+        return new File(dir, String.format(Locale.US, "assets_%02d.llpack", volId));
+    }
+
+    private boolean downloadRemoteRangeToFile(PackMeta pm, long offset, long length, File dst) {
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        File tmp = new File(dst.getAbsolutePath() + "." + Thread.currentThread().getId() + ".tmp");
+        try (RemoteStream rs = openRemoteRangeStream(pm, offset, offset + length - 1, 30000)) {
+            if (rs == null) return false;
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[65536];
+                long rem = length;
+                while (rem > 0) {
+                    int r = rs.input.read(buf, 0, (int) Math.min(buf.length, rem));
+                    if (r <= 0) break;
+                    fos.write(buf, 0, r);
+                    rem -= r;
+                }
+                if (rem != 0) {
+                    rs.abort();
+                    tmp.delete();
+                    return false;
+                }
+            }
+            if (dst.exists()) dst.delete();
+            if (tmp.renameTo(dst)) {
+                remoteHitCount.incrementAndGet();
+                remoteBytesDownloaded.addAndGet(length);
+                return true;
+            }
+            tmp.delete();
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "downloadRemoteRangeToFile failed for " + pm.filename + " @" + offset + ": " + e);
+            tmp.delete();
+            return false;
+        }
     }
 
     private static boolean extractSliceToFile(File src, long offset, long length, File dst) {
         File parent = dst.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
-        File tmp = new File(dst.getAbsolutePath() + ".tmp");
+        File tmp = new File(dst.getAbsolutePath() + "." + Thread.currentThread().getId() + ".tmp");
         try (RandomAccessFile raf = new RandomAccessFile(src, "r");
              FileOutputStream fos = new FileOutputStream(tmp)) {
             raf.seek(offset);
@@ -177,7 +540,7 @@ public final class AssetRouteHandler {
     private static boolean downloadUrlToFile(String targetUrl, File dst) {
         File parent = dst.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
-        File tmp = new File(dst.getAbsolutePath() + ".tmp");
+        File tmp = new File(dst.getAbsolutePath() + "." + Thread.currentThread().getId() + ".tmp");
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(targetUrl).openConnection();
@@ -204,10 +567,8 @@ public final class AssetRouteHandler {
         }
     }
 
-    private long[] findInPack(String name) {
-        byte[] data = this.idxBytes;
-        int n = this.idxCount;
-        if (data == null || n == 0 || name.length() != 26) return null;
+    private static long[] findInIndex(byte[] data, int n, String name) {
+        if (data == null || n == 0 || name == null || name.length() != 26) return null;
         byte[] key = name.getBytes(StandardCharsets.US_ASCII);
 
         int lo = 0, hi = n - 1;
@@ -239,6 +600,123 @@ public final class AssetRouteHandler {
     }
 
     /**
+     * Opens a verified HTTP Range stream [rangeStart..rangeEnd] (inclusive) from the configured
+     * remote mirrors with 302 CDN URL caching, automatic expiry refresh, and multi-mirror failover.
+     */
+    public RemoteStream openRemoteRangeStream(PackMeta pack, long rangeStart, long rangeEnd, int readTimeoutMs) {
+        if (pack == null || rangeStart < 0 || rangeEnd < rangeStart || rangeEnd >= pack.size) return null;
+        long expectedLen = rangeEnd - rangeStart + 1;
+        String rangeVal = "bytes=" + rangeStart + "-" + rangeEnd;
+        List<String> mirrors = getEffectiveMirrors();
+
+        for (String mirror : mirrors) {
+            String origUrl = mirror + "/" + pack.filename;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long now = System.currentTimeMillis();
+                ResolvedUrl cached = (attempt == 0) ? redirectCache.get(origUrl) : null;
+                boolean usedCache = cached != null && cached.expiresAtMs > now;
+                String startUrl = usedCache ? cached.url : origUrl;
+
+                RemoteStream rs = fetchRangeFollowingRedirects(startUrl, origUrl, pack.size, rangeStart, expectedLen, rangeVal, readTimeoutMs, mirror);
+                if (rs != null) {
+                    return rs;
+                }
+                if (usedCache) {
+                    // Cached signed CDN URL likely expired; evict and immediately retry from origUrl
+                    redirectCache.remove(origUrl);
+                    continue;
+                }
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(400L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
+                }
+            }
+        }
+        remoteFailCount.incrementAndGet();
+        return null;
+    }
+
+    private RemoteStream fetchRangeFollowingRedirects(
+        String startUrl, String origUrl, long fullPackSize, long rangeStart, long expectedLen,
+        String rangeVal, int readTimeoutMs, String mirrorLabel
+    ) {
+        String curUrl = startUrl;
+        for (int hop = 0; hop < 6; hop++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(curUrl).openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(readTimeoutMs);
+                conn.setRequestProperty("User-Agent", USER_AGENT);
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                conn.setRequestProperty("Range", rangeVal);
+
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    drainQuietly(conn);
+                    if (loc == null || loc.isEmpty()) {
+                        lastRemoteError = "Empty redirect from " + curUrl;
+                        return null;
+                    }
+                    curUrl = new URL(new URL(curUrl), loc).toString();
+                    continue;
+                }
+
+                boolean okStatus = (code == 206) || (code == 200 && rangeStart == 0 && expectedLen == fullPackSize);
+                if (!okStatus) {
+                    lastRemoteError = "HTTP " + code + " on " + origUrl;
+                    drainQuietly(conn);
+                    return null;
+                }
+
+                long cl = conn.getContentLengthLong();
+                if (cl >= 0 && cl != expectedLen) {
+                    lastRemoteError = "Length mismatch (" + cl + " != " + expectedLen + ") on " + origUrl;
+                    drainQuietly(conn);
+                    conn.disconnect();
+                    return null;
+                }
+
+                // Cache resolved CDN URL (e.g. release-assets.githubusercontent.com) for 25 min
+                if (!curUrl.equals(origUrl)) {
+                    redirectCache.put(origUrl, new ResolvedUrl(curUrl, System.currentTimeMillis() + REDIRECT_TTL_MS));
+                }
+                return new RemoteStream(conn, conn.getInputStream(), cl >= 0 ? cl : expectedLen, mirrorLabel);
+            } catch (Exception e) {
+                lastRemoteError = e.getClass().getSimpleName() + ": " + e.getMessage();
+                Log.w(TAG, "Remote range fetch error (" + curUrl + "): " + e);
+                if (conn != null) conn.disconnect();
+                return null;
+            }
+        }
+        lastRemoteError = "Too many redirects on " + origUrl;
+        return null;
+    }
+
+    private static void drainQuietly(HttpURLConnection conn) {
+        try (InputStream is = conn.getInputStream()) {
+            if (is != null) {
+                byte[] tmp = new byte[1024];
+                while (is.read(tmp) > 0) {}
+            }
+        } catch (Exception ignored) {
+            try (InputStream es = conn.getErrorStream()) {
+                if (es != null) {
+                    byte[] tmp = new byte[1024];
+                    while (es.read(tmp) > 0) {}
+                }
+            } catch (Exception ignored2) {}
+        }
+    }
+
+    /**
      * @return 0 = not found, 1 = served with known Content-Length (keep-alive safe), 2 = served with close
      */
     public int handle(String method, String path, String rangeHeader, boolean keepAlive, OutputStream out) throws IOException {
@@ -248,21 +726,44 @@ public final class AssetRouteHandler {
         String name = parts[parts.length - 1];
         if (name.length() < 4) return 0;
         boolean headOnly = "HEAD".equalsIgnoreCase(method);
+        String sub = name.substring(0, 2);
 
         String mode = config.assetMode == null ? "auto" : config.assetMode;
 
-        // 1. Try Mode A (llpack)
-        if (("auto".equals(mode) || "llpack".equals(mode))) {
-            if (idxBytes == null) {
+        // 0. Fast-path: already cached inside App files/D/
+        if (externalBaseDir != null) {
+            File appCached = new File(externalBaseDir, "D/" + sub + "/" + name);
+            if (appCached.isFile() && appCached.canRead() && appCached.length() > 0) {
+                serveFromRandomAccess(appCached, 0, appCached.length(), rangeHeader, headOnly, keepAlive, out);
+                return 1;
+            }
+        }
+
+        // Look up once in embedded semantic index (O(log N) in-memory)
+        long[] semLoc = findInIndex(embeddedIdxBytes, embeddedIdxCount, name);
+
+        // 1a. Try Local Semantic .llpack (App-private offline_packs/ or public Download/LinkLikeOffline/)
+        if (("auto".equals(mode) || "llpack".equals(mode)) && semLoc != null) {
+            PackMeta pm = getSemanticPack((int) semLoc[0]);
+            File localPack = findLocalSemanticPack(pm);
+            if (localPack != null) {
+                serveFromRandomAccess(localPack, semLoc[1], semLoc[2], rangeHeader, headOnly, keepAlive, out);
+                return 1;
+            }
+        }
+
+        // 1b. Try Local Legacy .llpack (backward compat for assets_00..07.llpack)
+        if ("auto".equals(mode) || "llpack".equals(mode)) {
+            if (legacyIdxBytes == null) {
                 long now = System.currentTimeMillis();
                 if (now - lastPackProbeMs > 5000L) {
                     reloadPackIndex();
                 }
             }
-            long[] loc = findInPack(name);
-            if (loc != null && activePackDir != null) {
-                File volFile = new File(activePackDir, String.format("assets_%02d.llpack", (int) loc[0]));
-                if (volFile.isFile()) {
+            long[] loc = findInIndex(legacyIdxBytes, legacyIdxCount, name);
+            if (loc != null && legacyPackDir != null) {
+                File volFile = resolveLegacyVolFile((int) loc[0]);
+                if (volFile != null && volFile.isFile()) {
                     serveFromRandomAccess(volFile, loc[1], loc[2], rangeHeader, headOnly, keepAlive, out);
                     return 1;
                 }
@@ -276,22 +777,119 @@ public final class AssetRouteHandler {
             if (res > 0) return res;
         }
 
-        // 3. Try Mode Dir (scattered D/{xx}/{name} in configured public folder or app external D/)
+        // 3. Try Mode Dir (scattered public directory)
         if ("auto".equals(mode) || "dir".equals(mode)) {
-            String sub = name.substring(0, 2);
-            File[] candidates = new File[]{
-                new File(config.rawDir + "/" + sub + "/" + name),
-                externalBaseDir != null ? new File(externalBaseDir, "D/" + sub + "/" + name) : null
-            };
-            for (File f : candidates) {
-                if (f != null && f.isFile() && f.canRead()) {
-                    serveFromRandomAccess(f, 0, f.length(), rangeHeader, headOnly, keepAlive, out);
-                    return 1;
-                }
+            File f = new File(config.rawDir + "/" + sub + "/" + name);
+            if (f.isFile() && f.canRead()) {
+                serveFromRandomAccess(f, 0, f.length(), rangeHeader, headOnly, keepAlive, out);
+                return 1;
+            }
+        }
+
+        // 4. Try Mode R (On-demand Remote HTTP Range over semantic .llpack mirrors)
+        if (("auto".equals(mode) || "remote".equals(mode)) && config.remoteAutoDownload && semLoc != null) {
+            PackMeta pm = getSemanticPack((int) semLoc[0]);
+            if (pm != null) {
+                int res = serveFromRemoteRange(pm, semLoc[1], semLoc[2], rangeHeader, headOnly, keepAlive, out);
+                if (res > 0) return res;
             }
         }
 
         return 0;
+    }
+
+    private int serveFromRemoteRange(
+        PackMeta pm, long baseOffset, long totalLen, String rangeHeader, boolean headOnly, boolean keepAlive, OutputStream out
+    ) throws IOException {
+        long start = 0;
+        long end = totalLen - 1;
+        int status = 200;
+
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+            try {
+                String spec = rangeHeader.substring(6).split(",")[0].trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    String s1 = spec.substring(0, dash).trim();
+                    String s2 = spec.substring(dash + 1).trim();
+                    if (!s1.isEmpty()) {
+                        start = Long.parseLong(s1);
+                        end = s2.isEmpty() ? totalLen - 1 : Math.min(totalLen - 1, Long.parseLong(s2));
+                    } else if (!s2.isEmpty()) {
+                        long suf = Long.parseLong(s2);
+                        start = Math.max(0, totalLen - suf);
+                        end = totalLen - 1;
+                    }
+                    if (start > end || start >= totalLen) {
+                        String hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + totalLen
+                            + "\r\nContent-Length: 0\r\nConnection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
+                        out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                        return 1;
+                    }
+                    status = 206;
+                }
+            } catch (Exception ignored) {
+                start = 0;
+                end = totalLen - 1;
+                status = 200;
+            }
+        }
+
+        long sliceLen = totalLen == 0 ? 0 : (end - start + 1);
+
+        // HEAD requests can be answered instantly from embedded assets.idx with zero network latency
+        if (headOnly || sliceLen == 0) {
+            writeAssetHeaders(out, status, start, end, totalLen, sliceLen, keepAlive);
+            out.flush();
+            return 1;
+        }
+
+        RemoteStream rs = openRemoteRangeStream(pm, baseOffset + start, baseOffset + end, 25000);
+        if (rs == null) return 0;
+
+        boolean completed = false;
+        try {
+            writeAssetHeaders(out, status, start, end, totalLen, sliceLen, keepAlive);
+            byte[] buf = new byte[65536];
+            long rem = sliceLen;
+            while (rem > 0) {
+                int r = rs.input.read(buf, 0, (int) Math.min(buf.length, rem));
+                if (r <= 0) {
+                    // Truncated upstream response after headers were sent -> must close client socket
+                    rs.abort();
+                    return 2;
+                }
+                out.write(buf, 0, r);
+                rem -= r;
+            }
+            out.flush();
+            completed = true;
+            remoteHitCount.incrementAndGet();
+            remoteBytesDownloaded.addAndGet(sliceLen);
+            return 1;
+        } finally {
+            if (completed) {
+                rs.close();
+            } else {
+                rs.abort();
+            }
+        }
+    }
+
+    private static void writeAssetHeaders(
+        OutputStream out, int status, long start, long end, long totalLen, long len, boolean keepAlive
+    ) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        sb.append(status == 206 ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+        sb.append("Content-Type: application/octet-stream\r\n");
+        sb.append("Accept-Ranges: bytes\r\n");
+        if (status == 206) {
+            sb.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(totalLen).append("\r\n");
+        }
+        sb.append("Content-Length: ").append(len).append("\r\n");
+        sb.append(keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
     }
 
     private void serveFromRandomAccess(File f, long baseOffset, long totalLen, String rangeHeader, boolean headOnly, boolean keepAlive, OutputStream out) throws IOException {
@@ -330,16 +928,7 @@ public final class AssetRouteHandler {
         }
 
         long len = totalLen == 0 ? 0 : (end - start + 1);
-        StringBuilder sb = new StringBuilder();
-        sb.append(status == 206 ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
-        sb.append("Content-Type: application/octet-stream\r\n");
-        sb.append("Accept-Ranges: bytes\r\n");
-        if (status == 206) {
-            sb.append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(totalLen).append("\r\n");
-        }
-        sb.append("Content-Length: ").append(len).append("\r\n");
-        sb.append(keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
-        out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+        writeAssetHeaders(out, status, start, end, totalLen, len, keepAlive);
 
         if (!headOnly && len > 0) {
             try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
@@ -400,7 +989,6 @@ public final class AssetRouteHandler {
                 } catch (Exception ignored) {}
             }
             out.flush();
-            // Do NOT call conn.disconnect() on normal completion so HttpURLConnection pools the TCP socket!
             return canKeep ? 1 : 2;
         } catch (Exception e) {
             Log.w(TAG, "LAN proxy failed for " + targetUrl + ": " + e);
