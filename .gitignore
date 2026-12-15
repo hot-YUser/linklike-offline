@@ -1,0 +1,15 @@
+build/
+out/
+*.apk
+*.jks
+*.keystore
+*.p12
+*.pass
+*.pem
+*.key
+*.llpack
+assets.idx
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
