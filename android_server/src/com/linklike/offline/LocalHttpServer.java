@@ -1,0 +1,735 @@
+package com.linklike.offline;
+
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.util.Log;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Lightweight zero-dependency embedded HTTP/1.1 loopback server for Link! Like! v6.5.0.
+ * Handles:
+ *   - /v1/*                    -> OpenAPI JSON endpoints + safe fallback & ring logging
+ *   - /android/*, /raw/*       -> Three-mode asset router (llpack / LAN / dir)
+ *   - /web/*                   -> Offline web stubs
+ *   - /ui, /_offline/*         -> v6.5 Ultimate Offline Console (in-app WebView & desktop browser)
+ */
+public final class LocalHttpServer {
+    private static final String TAG = "LinkLikeHTTP";
+    private static final int MAX_LOGS = 200;
+
+    private final Context ctx;
+    private final int port;
+    private final ConfigStore config;
+    private final SaveStore store;
+    private final AssetRouteHandler assets;
+    private final M1ApiHandler api;
+    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final Deque<String> recentLogs = new ArrayDeque<>();
+    private volatile boolean running;
+    private ServerSocket serverSocket;
+
+    public LocalHttpServer(Context ctx, int port, ConfigStore config, SaveStore store, AssetRouteHandler assets, M1ApiHandler api) {
+        this.ctx = ctx;
+        this.port = port;
+        this.config = config;
+        this.store = store;
+        this.assets = assets;
+        this.api = api;
+    }
+
+    public synchronized void start() {
+        if (running) return;
+        running = true;
+        Thread acceptThread = new Thread(this::acceptLoop, "LinkLike-HTTP-Accept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+    }
+
+    private void acceptLoop() {
+        try {
+            serverSocket = new ServerSocket(port, 64, InetAddress.getByName("127.0.0.1"));
+            serverSocket.setReuseAddress(true);
+            Log.i(TAG, "Listening on http://127.0.0.1:" + port);
+            while (running) {
+                Socket sock = serverSocket.accept();
+                sock.setTcpNoDelay(true);
+                sock.setSoTimeout(30000);
+                pool.execute(() -> handleConnection(sock));
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Accept loop error: " + e, e);
+        }
+    }
+
+    private void addLog(String line) {
+        synchronized (recentLogs) {
+            if (recentLogs.size() >= MAX_LOGS) recentLogs.removeFirst();
+            recentLogs.addLast(line);
+        }
+    }
+
+    private void handleConnection(Socket sock) {
+        try (Socket s = sock) {
+            BufferedInputStream in = new BufferedInputStream(s.getInputStream(), 32768);
+            OutputStream out = new java.io.BufferedOutputStream(s.getOutputStream(), 65536);
+
+            while (running) {
+                String reqLine = readLine(in);
+                if (reqLine == null || reqLine.isEmpty()) return;
+                String[] parts = reqLine.split(" ");
+                if (parts.length < 2) return;
+                String method = parts[0].trim();
+                String rawTarget = parts[1].trim();
+                String httpVer = parts.length >= 3 ? parts[2].trim() : "HTTP/1.1";
+                int qIdx = rawTarget.indexOf('?');
+                String path = qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget;
+                String query = qIdx >= 0 ? rawTarget.substring(qIdx + 1) : "";
+
+                Map<String, String> headers = new HashMap<>();
+                String hLine;
+                while ((hLine = readLine(in)) != null && !hLine.isEmpty()) {
+                    int c = hLine.indexOf(':');
+                    if (c > 0) {
+                        headers.put(hLine.substring(0, c).trim().toLowerCase(Locale.US), hLine.substring(c + 1).trim());
+                    }
+                }
+
+                String connHdr = headers.get("connection");
+                boolean keepAlive = !"HTTP/1.0".equalsIgnoreCase(httpVer)
+                    && (connHdr == null || !"close".equalsIgnoreCase(connHdr));
+
+                byte[] bodyBytes = new byte[0];
+                String cl = headers.get("content-length");
+                if (cl != null) {
+                    int len = Integer.parseInt(cl);
+                    if (len > 0 && len < 16 * 1024 * 1024) {
+                        bodyBytes = new byte[len];
+                        int read = 0;
+                        while (read < len) {
+                            int r = in.read(bodyBytes, read, len - read);
+                            if (r <= 0) return;
+                            read += r;
+                        }
+                    }
+                }
+
+                // Route 1: Asset requests (/android/... or /raw/...)
+                if (path.startsWith("/android/") || path.startsWith("/raw/")) {
+                    int res = assets.handle(method, path, headers.get("range"), keepAlive, out);
+                    if (res == 0) {
+                        addLog("ASSET 404 " + method + " " + path);
+                        Log.w(TAG, "[ASSET 404] " + method + " " + path);
+                        writeResponse(out, 404, "text/plain", "Not Found".getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    } else {
+                        addLog("ASSET OK " + method + " " + path);
+                        if (res == 2) keepAlive = false;
+                    }
+                    if (!keepAlive) return;
+                    continue;
+                }
+
+                // Route 2: OpenAPI /v1/*
+                if (path.startsWith("/v1/")) {
+                    JSONObject reqJson = new JSONObject();
+                    if (bodyBytes.length > 0) {
+                        String bs = new String(bodyBytes, StandardCharsets.UTF_8).trim();
+                        if (bs.startsWith("{")) {
+                            try { reqJson = new JSONObject(bs); } catch (Exception ignored) {}
+                        }
+                    }
+                    String resBody = null;
+                    boolean fallback = false;
+                    try {
+                        resBody = api.handleRaw(path, reqJson);
+                    } catch (Exception e) {
+                        Log.e(TAG, "API error on " + path + ": " + e, e);
+                        addLog("API ERR " + path + " -> " + e.getMessage());
+                        resBody = "{}";
+                    }
+                    if (resBody == null) {
+                        fallback = true;
+                        resBody = "{}";
+                    }
+                    addLog((fallback ? "API FALLBACK " : "API OK ") + method + " " + path);
+                    Log.i(TAG, (fallback ? "[FALLBACK] " : "[OK] ") + method + " " + path);
+                    byte[] payload = resBody.getBytes(StandardCharsets.UTF_8);
+                    writeResponse(out, 200, "application/json; charset=utf-8", payload, CommonHeaders.build(store, config), keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+
+                // Route 3: Local management UI & debug endpoints
+                if (path.equals("/ui") || path.equals("/")) {
+                    boolean savedBanner = query.contains("saved=1");
+                    String importState = query.contains("import=ok") ? "ok" : (query.contains("import=fail") ? "fail" : "");
+                    writeResponse(out, 200, "text/html; charset=utf-8",
+                        renderUiHtml(savedBanner, importState).getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/config") && "POST".equalsIgnoreCase(method)) {
+                    handleUpdateConfig(new String(bodyBytes, StandardCharsets.UTF_8));
+                    writeResponse(out, 302, "text/plain", "Saved".getBytes(StandardCharsets.UTF_8), mapOf("Location", "/ui?saved=1"), keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/profile") && "POST".equalsIgnoreCase(method)) {
+                    handleUpdateProfile(new String(bodyBytes, StandardCharsets.UTF_8));
+                    writeResponse(out, 302, "text/plain", "Saved".getBytes(StandardCharsets.UTF_8), mapOf("Location", "/ui?saved=1"), keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/clear_cache") && "POST".equalsIgnoreCase(method)) {
+                    int removed = clearHotCache();
+                    addLog("Cleared hot cache files: " + removed);
+                    writeResponse(out, 302, "text/plain", "Cleared".getBytes(StandardCharsets.UTF_8), mapOf("Location", "/ui?saved=1"), keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/save_export") && "GET".equalsIgnoreCase(method)) {
+                    try {
+                        byte[] dbBytes = store.exportSaveDbBytes();
+                        Map<String, String> extra = new HashMap<>();
+                        extra.put("Content-Disposition", "attachment; filename=\"linklike_v65_save.db\"");
+                        writeResponse(out, 200, "application/octet-stream", dbBytes, extra, keepAlive);
+                    } catch (Exception e) {
+                        writeResponse(out, 500, "text/plain", ("Export failed: " + e.getMessage()).getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    }
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/save_import") && "POST".equalsIgnoreCase(method)) {
+                    byte[] rawDb = extractUploadedSqlite(bodyBytes, headers.get("content-type"));
+                    boolean ok = store.importSaveDbBytes(rawDb);
+                    if (ok) api.invalidateCardCache();
+                    addLog(ok ? "Imported player_save.db (" + rawDb.length + " bytes)" : "Import player_save.db FAILED (invalid SQLite)");
+                    if (headers.get("content-type") != null && headers.get("content-type").contains("multipart/form-data")) {
+                        writeResponse(out, 302, "text/plain", (ok ? "Imported" : "Failed").getBytes(StandardCharsets.UTF_8),
+                            mapOf("Location", "/ui?import=" + (ok ? "ok" : "fail")), keepAlive);
+                    } else {
+                        writeResponse(out, ok ? 200 : 400, "application/json", ("{\"ok\":" + ok + "}").getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    }
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/health") || path.equals("/_offline/status")) {
+                    writeResponse(out, 200, "application/json; charset=utf-8",
+                        buildStatusJson().toString(2).getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+                if (path.equals("/_offline/logs")) {
+                    JSONArray arr = new JSONArray();
+                    synchronized (recentLogs) {
+                        for (String l : recentLogs) arr.put(l);
+                    }
+                    JSONObject info = new JSONObject();
+                    info.put("asset_status", assets.getStatusSummary());
+                    info.put("asset_mode", config.assetMode);
+                    info.put("lan_url", config.lanUrl);
+                    info.put("unlock_all", config.unlockAll);
+                    info.put("hooks_active", NativeBridge.isHooked());
+                    info.put("logs", arr);
+                    writeResponse(out, 200, "application/json; charset=utf-8", info.toString(2).getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+
+                // Route 4: Offline web fallback
+                if (path.startsWith("/web")) {
+                    String html = "<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;padding:24px;background:#f4f6fa;color:#1e293b'><h3>リンクラ v6.5 離線版</h3><p>本端點為離線存根 (" + escapeHtml(path) + ")</p><p><a href='/ui'>開啟離線控制台</a></p></body>";
+                    writeResponse(out, 200, "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                    if (!keepAlive) return;
+                    continue;
+                }
+
+                addLog("OTHER 404 " + method + " " + path);
+                writeResponse(out, 404, "text/plain", "Not Found".getBytes(StandardCharsets.UTF_8), null, keepAlive);
+                if (!keepAlive) return;
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "Conn closed: " + e.getMessage());
+        }
+    }
+
+    private JSONObject buildStatusJson() throws Exception {
+        JSONObject h = new JSONObject();
+        h.put("ok", true);
+        h.put("variant", config.variant);
+        h.put("app_version", config.appVersion);
+        h.put("package_id", config.packageId);
+        h.put("port", port);
+        h.put("hooks_active", NativeBridge.isHooked());
+        h.put("asset_mode", config.assetMode);
+        h.put("asset_status", assets.getStatusSummary());
+
+        h.put("unlock_all", config.unlockAll);
+        h.put("max_all_levels", config.maxAllLevels);
+        h.put("gacha_all_banners", !"latest20".equalsIgnoreCase(config.gachaFilter));
+        h.put("gacha_filter", config.gachaFilter);
+        h.put("gacha_sort_order", config.gachaSortOrder);
+        h.put("gacha_pin_series_id", config.gachaPinSeriesId);
+        h.put("time_mode", config.timeMode);
+        h.put("custom_date_time", config.customDateTime);
+        h.put("effective_server_date", config.getEffectiveServerDateIso());
+        h.put("missions_default_completed", config.missionsDefaultCompleted);
+        h.put("hide_red_badges", config.hideRedBadges);
+
+        h.put("header_show_chapter_rank", config.headerShowChapterRank);
+        h.put("header_show_bgm_player", config.headerShowBgmPlayer);
+        h.put("header_show_help", config.headerShowHelp);
+        h.put("header_show_offline_badge", config.headerShowOfflineBadge);
+        h.put("header_show_jewel", config.headerShowJewel);
+        h.put("header_offline_badge_opens_console", config.headerOfflineBadgeOpensConsole);
+
+        h.put("show_beginner_mission", config.showBeginnerMission);
+        h.put("enable_login_bonus", config.enableLoginBonus);
+        h.put("home_bgm_mode", config.homeBgmMode);
+        h.put("show_movie_download_size", config.showMovieDownloadSize);
+        h.put("disable_volume_auto_protect", config.disableVolumeAutoProtect);
+
+        h.put("title_show_credits", config.titleShowCredits);
+        h.put("title_show_copyright", config.titleShowCopyright);
+        h.put("title_show_clear_cache", config.titleShowClearCache);
+        h.put("title_show_important_notice", config.titleShowImportantNotice);
+        h.put("title_show_refund_info", config.titleShowRefundInfo);
+        h.put("title_show_legacy_online_buttons", config.titleShowLegacyOnlineButtons);
+
+        h.put("player_name", store.getPlayerName());
+        h.put("watched_adv", store.countSaveTable("adv_watched"));
+        h.put("rhythm_scores", store.countSaveTable("rhythm_scores"));
+        h.put("gacha_pulls", store.countSaveTable("gacha_history"));
+        h.put("quest_clears", store.countSaveTable("quest_clears"));
+        h.put("card_progress", store.countSaveTable("card_progress"));
+        h.put("shop_purchases", store.countSaveTable("shop_purchases"));
+        h.put("missions_claimed", store.countSaveTable("missions_claimed"));
+        return h;
+    }
+
+    private static boolean parseBool(String v) {
+        return "1".equals(v) || "true".equalsIgnoreCase(v) || "on".equalsIgnoreCase(v);
+    }
+
+    private Map<String, String> parseForm(String formBody) {
+        Map<String, String> m = new HashMap<>();
+        if (formBody == null || formBody.isEmpty()) return m;
+        for (String pair : formBody.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            try {
+                String k = URLDecoder.decode(pair.substring(0, eq), "UTF-8");
+                String v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim();
+                m.put(k, v);
+            } catch (Exception ignored) {}
+        }
+        return m;
+    }
+
+    private void handleUpdateProfile(String formBody) {
+        Map<String, String> f = parseForm(formBody);
+        if (f.containsKey("playerName") && !f.get("playerName").isEmpty()) {
+            store.setKv("player_name", f.get("playerName"));
+        }
+        if (f.containsKey("comment")) {
+            store.setKv("comment", f.get("comment"));
+        }
+        addLog("Updated player profile");
+    }
+
+    private void handleUpdateConfig(String formBody) {
+        Map<String, String> f = parseForm(formBody);
+        String section = f.get("form_section");
+
+        if (f.containsKey("assetMode")) config.assetMode = f.get("assetMode");
+        if (f.containsKey("lanUrl")) config.lanUrl = f.get("lanUrl");
+        if (f.containsKey("llpackDir")) config.llpackDir = f.get("llpackDir");
+        if (f.containsKey("rawDir")) config.rawDir = f.get("rawDir");
+        if (f.containsKey("homeBgmMode")) config.homeBgmMode = f.get("homeBgmMode");
+        if (f.containsKey("timeMode")) {
+            config.timeMode = f.get("timeMode");
+            config.resetCustomTimeAnchor();
+        }
+        if (f.containsKey("customDateTime") && !f.get("customDateTime").isEmpty()) {
+            config.customDateTime = f.get("customDateTime");
+            config.resetCustomTimeAnchor();
+        }
+        if (f.containsKey("gachaFilter")) {
+            config.gachaFilter = f.get("gachaFilter");
+            config.gachaAllBanners = !"latest20".equalsIgnoreCase(config.gachaFilter);
+        }
+        if (f.containsKey("gachaSortOrder")) config.gachaSortOrder = f.get("gachaSortOrder");
+        if (f.containsKey("gachaPinSeriesId")) {
+            try { config.gachaPinSeriesId = Integer.parseInt(f.get("gachaPinSeriesId")); } catch (Exception ignored) { config.gachaPinSeriesId = 0; }
+        }
+
+        boolean prevUnlock = config.unlockAll;
+        boolean prevMaxLvl = config.maxAllLevels;
+        if ("v65_all".equals(section)) {
+            // Checkbox form submission: present => true, omitted => false
+            config.headerShowChapterRank = f.containsKey("headerShowChapterRank");
+            config.headerShowBgmPlayer = f.containsKey("headerShowBgmPlayer");
+            config.headerShowHelp = f.containsKey("headerShowHelp");
+            config.headerShowOfflineBadge = f.containsKey("headerShowOfflineBadge");
+            config.headerShowJewel = f.containsKey("headerShowJewel");
+            config.headerOfflineBadgeOpensConsole = f.containsKey("headerOfflineBadgeOpensConsole");
+
+            config.showBeginnerMission = f.containsKey("showBeginnerMission");
+            config.enableLoginBonus = f.containsKey("enableLoginBonus");
+            config.showMovieDownloadSize = f.containsKey("showMovieDownloadSize");
+            config.disableVolumeAutoProtect = f.containsKey("disableVolumeAutoProtect");
+            config.missionsDefaultCompleted = f.containsKey("missionsDefaultCompleted");
+            config.hideRedBadges = f.containsKey("hideRedBadges");
+            config.maxAllLevels = f.containsKey("maxAllLevels");
+
+            config.titleShowCredits = f.containsKey("titleShowCredits");
+            config.titleShowCopyright = f.containsKey("titleShowCopyright");
+            config.titleShowClearCache = f.containsKey("titleShowClearCache");
+            config.titleShowImportantNotice = f.containsKey("titleShowImportantNotice");
+            config.titleShowRefundInfo = f.containsKey("titleShowRefundInfo");
+            config.titleShowLegacyOnlineButtons = f.containsKey("titleShowLegacyOnlineButtons");
+
+            if (f.containsKey("unlockAll")) config.unlockAll = parseBool(f.get("unlockAll"));
+            if (f.containsKey("gachaAllBanners") && !f.containsKey("gachaFilter")) {
+                config.gachaAllBanners = parseBool(f.get("gachaAllBanners"));
+                config.gachaFilter = config.gachaAllBanners ? "all" : "latest20";
+            }
+        } else {
+            // Partial API POST updates (e.g. curl test scripts)
+            if (f.containsKey("unlockAll")) config.unlockAll = parseBool(f.get("unlockAll"));
+            if (f.containsKey("maxAllLevels")) config.maxAllLevels = parseBool(f.get("maxAllLevels"));
+            if (f.containsKey("gachaAllBanners") && !f.containsKey("gachaFilter")) {
+                config.gachaAllBanners = parseBool(f.get("gachaAllBanners"));
+                config.gachaFilter = config.gachaAllBanners ? "all" : "latest20";
+            }
+            if (f.containsKey("missionsDefaultCompleted")) config.missionsDefaultCompleted = parseBool(f.get("missionsDefaultCompleted"));
+            if (f.containsKey("hideRedBadges")) config.hideRedBadges = parseBool(f.get("hideRedBadges"));
+            if (f.containsKey("headerShowChapterRank")) config.headerShowChapterRank = parseBool(f.get("headerShowChapterRank"));
+            if (f.containsKey("headerShowBgmPlayer")) config.headerShowBgmPlayer = parseBool(f.get("headerShowBgmPlayer"));
+            if (f.containsKey("headerShowHelp")) config.headerShowHelp = parseBool(f.get("headerShowHelp"));
+            if (f.containsKey("headerShowOfflineBadge")) config.headerShowOfflineBadge = parseBool(f.get("headerShowOfflineBadge"));
+            if (f.containsKey("headerShowJewel")) config.headerShowJewel = parseBool(f.get("headerShowJewel"));
+            if (f.containsKey("headerOfflineBadgeOpensConsole")) config.headerOfflineBadgeOpensConsole = parseBool(f.get("headerOfflineBadgeOpensConsole"));
+            if (f.containsKey("showBeginnerMission")) config.showBeginnerMission = parseBool(f.get("showBeginnerMission"));
+            if (f.containsKey("enableLoginBonus")) config.enableLoginBonus = parseBool(f.get("enableLoginBonus"));
+            if (f.containsKey("showMovieDownloadSize")) config.showMovieDownloadSize = parseBool(f.get("showMovieDownloadSize"));
+            if (f.containsKey("disableVolumeAutoProtect")) config.disableVolumeAutoProtect = parseBool(f.get("disableVolumeAutoProtect"));
+            if (f.containsKey("titleShowCredits")) config.titleShowCredits = parseBool(f.get("titleShowCredits"));
+            if (f.containsKey("titleShowCopyright")) config.titleShowCopyright = parseBool(f.get("titleShowCopyright"));
+            if (f.containsKey("titleShowClearCache")) config.titleShowClearCache = parseBool(f.get("titleShowClearCache"));
+            if (f.containsKey("titleShowImportantNotice")) config.titleShowImportantNotice = parseBool(f.get("titleShowImportantNotice"));
+            if (f.containsKey("titleShowRefundInfo")) config.titleShowRefundInfo = parseBool(f.get("titleShowRefundInfo"));
+            if (f.containsKey("titleShowLegacyOnlineButtons")) config.titleShowLegacyOnlineButtons = parseBool(f.get("titleShowLegacyOnlineButtons"));
+        }
+
+        if (config.unlockAll != prevUnlock || config.maxAllLevels != prevMaxLvl) {
+            api.invalidateCardCache();
+        }
+        config.save();
+        assets.reloadPackIndex();
+        addLog("Saved v6.5 config & synced native hooks");
+    }
+
+    private static byte[] extractUploadedSqlite(byte[] body, String contentType) {
+        if (body == null || body.length < 16) return new byte[0];
+        if (body[0] == 'S' && body[1] == 'Q' && body[2] == 'L' && body[3] == 'i') {
+            return body;
+        }
+        byte[] magic = "SQLite format 3\0".getBytes(StandardCharsets.US_ASCII);
+        int start = indexOfBytes(body, magic, 0);
+        if (start < 0) return new byte[0];
+        int end = body.length;
+        if (contentType != null && contentType.contains("boundary=")) {
+            String bnd = contentType.substring(contentType.indexOf("boundary=") + 9).trim();
+            int semi = bnd.indexOf(';');
+            if (semi > 0) bnd = bnd.substring(0, semi).trim();
+            if (bnd.startsWith("\"") && bnd.endsWith("\"") && bnd.length() > 2) bnd = bnd.substring(1, bnd.length() - 1);
+            byte[] sep = ("\r\n--" + bnd).getBytes(StandardCharsets.US_ASCII);
+            int pos = indexOfBytes(body, sep, start + 16);
+            if (pos > start) end = pos;
+        }
+        byte[] out = new byte[end - start];
+        System.arraycopy(body, start, out, 0, out.length);
+        return out;
+    }
+
+    private static int indexOfBytes(byte[] hay, byte[] needle, int from) {
+        outer:
+        for (int i = from; i <= hay.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (hay[i + j] != needle[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    private int clearHotCache() {
+        File ext = ctx.getExternalFilesDir(null);
+        if (ext == null) ext = ctx.getFilesDir();
+        File dDir = new File(ext, "D");
+        return deleteChildren(dDir);
+    }
+
+    private int deleteChildren(File dir) {
+        if (dir == null || !dir.isDirectory()) return 0;
+        int count = 0;
+        File[] list = dir.listFiles();
+        if (list == null) return 0;
+        for (File f : list) {
+            if (f.isDirectory()) count += deleteChildren(f);
+            if (f.delete()) count++;
+        }
+        return count;
+    }
+
+    private String renderUiHtml(boolean savedBanner, String importState) {
+        boolean hookOk = NativeBridge.isHooked();
+        boolean packOk = assets.getStatusSummary().startsWith("llpack active");
+        StringBuilder sb = new StringBuilder(8192);
+        sb.append("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>")
+          .append("<title>リンクラ v6.5 離線控制台</title>")
+          .append("<style>")
+          .append("*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;background:#f4f6fa;color:#1e293b;max-width:760px;margin:0 auto;padding:14px 14px 40px}")
+          .append(".banner{padding:10px 14px;border-radius:8px;margin-bottom:12px;font-weight:600;font-size:14px}")
+          .append(".b-ok{background:#dcfce7;color:#166534;border:1px solid #bbf7d0}")
+          .append(".b-err{background:#fee2e2;color:#991b1b;border:1px solid #fecaca}")
+          .append(".card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px}")
+          .append("h3{margin:0 0 12px;font-size:15px;color:#0f172a;display:flex;align-items:center;justify-content:space-between}")
+          .append(".pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:700}")
+          .append(".p-green{background:#dcfce7;color:#15803d}.p-amber{background:#fef3c7;color:#b45309}.p-red{background:#fee2e2;color:#b91c1c}")
+          .append(".meta{font-size:13px;color:#475569;line-height:1.7}")
+          .append(".grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}")
+          .append(".stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px;text-align:center}")
+          .append(".stat span{font-size:11px;color:#64748b}.stat b{display:block;font-size:18px;color:#1e40af;margin-top:2px}")
+          .append(".trow{display:flex;align-items:center;justify-content:space-between;padding:9px 0;border-bottom:1px solid #f1f5f9;gap:12px}")
+          .append(".trow:last-child{border-bottom:0}.trow span{font-size:14px;font-weight:500}")
+          .append(".sw{position:relative;display:inline-block;width:44px;height:24px;flex-shrink:0}")
+          .append(".sw input{opacity:0;width:0;height:0}.sl{position:absolute;cursor:pointer;inset:0;background:#cbd5e1;border-radius:24px;transition:.2s}")
+          .append(".sl:before{content:'';position:absolute;height:18px;width:18px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s}")
+          .append(".sw input:checked+.sl{background:#2563eb}.sw input:checked+.sl:before{transform:translateX(20px)}")
+          .append("label.fl{display:block;font-size:13px;font-weight:600;color:#334155;margin-top:10px}")
+          .append("input[type=text],input[type=file],input[type=datetime-local],select{width:100%;padding:9px 10px;margin-top:4px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;color:#0f172a}")
+          .append(".btnrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}")
+          .append("button,.btn{display:inline-block;padding:10px 16px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;text-decoration:none;font-size:14px}")
+          .append(".btn-ok{background:#16a34a}.btn-warn{background:#d97706}.btn-danger{background:#dc2626}.btn-ghost{background:#e2e8f0;color:#1e293b}")
+          .append("pre{background:#1e293b;color:#e2e8f0;padding:10px;border-radius:8px;overflow:auto;max-height:240px;font-size:11px;margin:8px 0 0}")
+          .append("</style></head><body>");
+
+        if (savedBanner) sb.append("<div class='banner b-ok'>設定已儲存並即時同步至遊戲核心</div>");
+        if ("ok".equals(importState)) sb.append("<div class='banner b-ok'>存檔已還原，建議重新啟動遊戲套用完整資料</div>");
+        if ("fail".equals(importState)) sb.append("<div class='banner b-err'>存檔匯入失敗（無效 SQLite 檔案）</div>");
+
+        // 1. System Status Card
+        sb.append("<div class=card><h3><span>リンクラ v").append(escapeHtml(config.appVersion))
+          .append(" 終極離線版</span><span class='pill ").append(hookOk ? "p-green" : "p-red").append("'>")
+          .append(hookOk ? "Hook 已就緒" : "Hook 未啟用").append("</span></h3>")
+          .append("<div class=meta>套件：<code>").append(escapeHtml(config.packageId)).append("</code> · 連接埠：<code>:")
+          .append(port).append("</code><br>資源包：<span class='pill ").append(packOk ? "p-green" : "p-amber").append("'>")
+          .append(escapeHtml(assets.getStatusSummary())).append("</span></div>")
+          .append("<div class=grid>")
+          .append("<div class=stat><span>活動紀錄</span><b>").append(store.countSaveTable("adv_watched")).append("</b></div>")
+          .append("<div class=stat><span>音遊成績</span><b>").append(store.countSaveTable("rhythm_scores")).append("</b></div>")
+          .append("<div class=stat><span>轉蛋紀錄</span><b>").append(store.countSaveTable("gacha_history")).append("</b></div>")
+          .append("<div class=stat><span>舞台過關</span><b>").append(store.countSaveTable("quest_clears")).append("</b></div>")
+          .append("</div></div>");
+
+        // 2. Main Unified Switch Form
+        sb.append("<form method=POST action='/_offline/config'><input type=hidden name=form_section value=v65_all>");
+
+        sb.append("<div class=card><h3><span>頂欄 Header 融合配置</span><span class='pill p-green'>即時生效</span></h3>")
+          .append(toggleRow("headerShowChapterRank", "Chapter RANK 按鈕", config.headerShowChapterRank))
+          .append(toggleRow("headerShowBgmPlayer", "BGM Selector 按鈕", config.headerShowBgmPlayer))
+          .append(toggleRow("headerShowHelp", "クイックマニュアル（? 按鈕）", config.headerShowHelp))
+          .append(toggleRow("headerShowOfflineBadge", "右上角 OFF-LINE 圖標", config.headerShowOfflineBadge))
+          .append(toggleRow("headerOfflineBadgeOpensConsole", "點擊 OFF-LINE 圖標開啟本控制台", config.headerOfflineBadgeOpensConsole))
+          .append(toggleRow("headerShowJewel", "顯示 v5 SIsCa 道具餘額", config.headerShowJewel))
+          .append("</div>");
+
+        sb.append("<div class=card><h3><span>日期與時鐘模式</span><span class='pill p-green'>即時生效</span></h3>")
+          .append("<label class=fl>遊戲內日期時間來源</label><select name=timeMode id=timeMode onchange='toggleCustomTime()'>")
+          .append(opt("fixed", "固定關服紀念日（2026/06/30 10:00，預設）", config.timeMode))
+          .append(opt("realtime", "跟隨裝置即時日期時間（原版 v6）", config.timeMode))
+          .append(opt("custom", "自訂任意日期時間", config.timeMode))
+          .append("</select>")
+          .append("<div id=customTimeWrap style='").append("custom".equalsIgnoreCase(config.timeMode) ? "" : "display:none").append("'>")
+          .append("<label class=fl>自訂日期時間（本地時區）</label><input type=datetime-local name=customDateTime value='")
+          .append(escapeHtml(config.customDateTime)).append("'></div></div>");
+
+        sb.append("<div class=card><h3><span>轉蛋卡池管理（全 215 歷史卡池）</span><span class='pill p-green'>9999 年永不過期</span></h3>")
+          .append("<label class=fl>卡池分類篩選</label><select name=gachaFilter>")
+          .append(opt("all", "全部 215 個歷史卡池（預設）", config.gachaFilter))
+          .append(opt("latest20", "精選最新 20 池", config.gachaFilter))
+          .append(opt("105", "105 期卡池（2025–2026，95 池）", config.gachaFilter))
+          .append(opt("104", "104 期卡池（2024–2025，68 池）", config.gachaFilter))
+          .append(opt("103", "103 期卡池（2023–2024，45 池）", config.gachaFilter))
+          .append(opt("birthday", "全成員生日限定（26 池）", config.gachaFilter))
+          .append(opt("special", "PARTY!／LEGENDARY／週年紀念（18 池）", config.gachaFilter))
+          .append("</select>")
+          .append("<label class=fl>卡池排序方向</label><select name=gachaSortOrder>")
+          .append(opt("newest", "由新到舊（2026 → 2023，預設）", config.gachaSortOrder))
+          .append(opt("oldest", "由舊到新（2023 → 2026）", config.gachaSortOrder))
+          .append("</select>")
+          .append("<label class=fl>快速搜尋並置頂指定卡池（進入轉蛋直達第 1 池）</label>")
+          .append("<input type=text id=gachaSearch placeholder='輸入關鍵字篩選（例：2023、BIRTHDAY、Kaho、PARTY）' oninput='filterGacha()'>")
+          .append("<select name=gachaPinSeriesId id=gachaPinSelect>")
+          .append("<option value='0'").append(config.gachaPinSeriesId == 0 ? " selected" : "").append(">（不置頂 — 依排序顯示）</option>")
+          .append(buildGachaPinOptionsHtml())
+          .append("</select></div>");
+
+        sb.append("<div class=card><h3><span>首頁、音遊與玩法設定</span></h3>")
+          .append(toggleRow("showBeginnerMission", "首頁左上「初心者ミッション」按鈕", config.showBeginnerMission))
+          .append(toggleRow("hideRedBadges", "全遊戲隱藏提示紅點", config.hideRedBadges))
+          .append(toggleRow("missionsDefaultCompleted", "所有任務與獎勵預設已完成", config.missionsDefaultCompleted))
+          .append(toggleRow("maxAllLevels", "全遊戲等級直接封頂（Fan Lv.9999／成員 999／曲熟練 50／舞台 LOVELIVE／音遊 LL100）", config.maxAllLevels))
+          .append(toggleRow("enableLoginBonus", "登入時進入 7 日登入獎勵畫面", config.enableLoginBonus))
+          .append(toggleRow("showMovieDownloadSize", "影片確認窗顯示真實 MB 容量", config.showMovieDownloadSize))
+          .append(toggleRow("disableVolumeAutoProtect", "停用 v6 初次啟動強制壓低主音量", config.disableVolumeAutoProtect))
+          .append("<label class=fl>首頁背景音樂模式</label><select name=homeBgmMode>")
+          .append(opt("v6", "v6 65 首官方 BGM 播放器（音遊零衝突）", config.homeBgmMode))
+          .append(opt("v5", "v5 原版隨季節自動 Home BGM", config.homeBgmMode))
+          .append("</select>")
+          .append("<label class=fl>卡片與劇情解鎖模式</label><select name=unlockAll>")
+          .append(opt("1", "全解鎖典藏（全 549 卡／全曲／全劇情）", config.unlockAll ? "1" : "0"))
+          .append(opt("0", "純開荒養成（初始卡組＋抽卡收集）", config.unlockAll ? "1" : "0"))
+          .append("</select></div>");
+
+        sb.append("<div class=card><h3><span>標題畫面選單項目</span></h3>")
+          .append(toggleRow("titleShowCredits", "工作人員名單（Credits）", config.titleShowCredits))
+          .append(toggleRow("titleShowCopyright", "版權宣告（Copyright）", config.titleShowCopyright))
+          .append(toggleRow("titleShowClearCache", "清除快取（ClearCache）", config.titleShowClearCache))
+          .append(toggleRow("titleShowImportantNotice", "關服重要通知（ImportantNotice）", config.titleShowImportantNotice))
+          .append(toggleRow("titleShowRefundInfo", "有償 SIsCa 退款資訊（RefundInfo）", config.titleShowRefundInfo))
+          .append(toggleRow("titleShowLegacyOnlineButtons", "v5 線上遺留按鈕（引繼／客服／登出等）", config.titleShowLegacyOnlineButtons))
+          .append("</div>");
+
+        sb.append("<div class=card><h3><span>資源路由設定</span></h3>")
+          .append("<label class=fl>資源模式</label><select name=assetMode>")
+          .append(opt("auto", "自動（.llpack → 區網 → 散檔）", config.assetMode))
+          .append(opt("llpack", "分捲封裝 (.llpack)", config.assetMode))
+          .append(opt("lan", "區網資產伺服器", config.assetMode))
+          .append(opt("dir", "本機散檔目錄", config.assetMode))
+          .append("</select>")
+          .append("<label class=fl>.llpack 封裝目錄</label><input type=text name=llpackDir value='").append(escapeHtml(config.llpackDir)).append("'>")
+          .append("<label class=fl>區網資產伺服器 URL</label><input type=text name=lanUrl value='").append(escapeHtml(config.lanUrl)).append("' placeholder='http://192.168.1.10:18494'>")
+          .append("<label class=fl>散檔 D/ 目錄</label><input type=text name=rawDir value='").append(escapeHtml(config.rawDir)).append("'>")
+          .append("<div class=btnrow><button type=submit>儲存全部設定</button></div></div></form>");
+
+        // 3. Player Profile Card
+        sb.append("<div class=card><h3><span>玩家資料</span></h3><form method=POST action='/_offline/profile'>")
+          .append("<label class=fl>玩家名稱</label><input type=text name=playerName value='").append(escapeHtml(store.getPlayerName())).append("'>")
+          .append("<label class=fl>個人簡介</label><input type=text name=comment value='").append(escapeHtml(store.getComment())).append("'>")
+          .append("<div class=btnrow><button type=submit>更新玩家資料</button></div></form></div>");
+
+        // 4. Backup & Maintenance Card
+        sb.append("<div class=card><h3><span>存檔備份與維護</span></h3>")
+          .append("<div class=btnrow>")
+          .append("<a class='btn btn-ok' href='/_offline/save_export'>匯出存檔 (.db)</a>")
+          .append("<form method=POST action='/_offline/clear_cache' style='margin:0'><button class='btn-danger' type=submit>清除 App 熱快取</button></form>")
+          .append("</div>")
+          .append("<form method=POST action='/_offline/save_import' enctype='multipart/form-data'>")
+          .append("<label class=fl>還原備份存檔 (.db)</label><input type=file name=file accept='.db,.sqlite,*/*'>")
+          .append("<div class=btnrow><button class='btn-warn' type=submit>匯入並覆蓋存檔</button></div></form></div>");
+
+        // 5. Recent Logs Card
+        sb.append("<div class=card><h3><span>最近本地伺服器日誌</span></h3><pre>");
+        synchronized (recentLogs) {
+            for (String l : recentLogs) sb.append(escapeHtml(l)).append('\n');
+        }
+        sb.append("</pre></div>")
+          .append("<script>")
+          .append("function toggleCustomTime(){var s=document.getElementById('timeMode');var w=document.getElementById('customTimeWrap');if(s&&w)w.style.display=(s.value==='custom'?'block':'none');}")
+          .append("var G_ALL=[];(function(){var sel=document.getElementById('gachaPinSelect');if(!sel)return;for(var i=1;i<sel.options.length;i++){G_ALL.push([sel.options[i].value,sel.options[i].text]);}})();")
+          .append("function filterGacha(){var q=(document.getElementById('gachaSearch').value||'').trim().toLowerCase();var sel=document.getElementById('gachaPinSelect');if(!sel)return;var cur=sel.value;sel.options.length=1;var hits=0;for(var i=0;i<G_ALL.length;i++){if(q===''||G_ALL[i][1].toLowerCase().indexOf(q)>=0){var o=document.createElement('option');o.value=G_ALL[i][0];o.text=G_ALL[i][1];if(o.value===cur)o.selected=true;sel.add(o);hits++;}}if(q!==''&&hits===1)sel.selectedIndex=1;}")
+          .append("</script></body></html>");
+        return sb.toString();
+    }
+
+    private String buildGachaPinOptionsHtml() {
+        StringBuilder sb = new StringBuilder(16384);
+        SQLiteDatabase mdb = store.master();
+        if (mdb == null) return "";
+        try (Cursor c = mdb.rawQuery("SELECT Id, OrderId, StartTime, GachaSeriesName FROM GachaSeries ORDER BY OrderId ASC, Id DESC", null)) {
+            while (c.moveToNext()) {
+                int id = c.getInt(0);
+                int ord = c.getInt(1);
+                String iso = M1ApiHandler.ticksToIso(c.getLong(2));
+                String ym = iso.length() >= 7 ? iso.substring(0, 7).replace('-', '/') : "";
+                String name = M1ApiHandler.nonNull(c.getString(3)).replace('\u00A0', ' ');
+                sb.append("<option value='").append(id).append("'")
+                  .append(id == config.gachaPinSeriesId ? " selected" : "")
+                  .append(">#").append(String.format(Locale.US, "%03d", ord))
+                  .append(" [").append(ym).append("] ").append(escapeHtml(name))
+                  .append("</option>");
+            }
+        } catch (Exception ignored) {}
+        return sb.toString();
+    }
+
+    private static String toggleRow(String name, String label, boolean checked) {
+        return "<div class=trow><span>" + label + "</span><label class=sw><input type=checkbox name='" + name + "' value=1"
+            + (checked ? " checked" : "") + "><span class=sl></span></label></div>";
+    }
+
+    private static String opt(String val, String label, String cur) {
+        return "<option value='" + val + "'" + (val.equals(cur) ? " selected" : "") + ">" + label + "</option>";
+    }
+
+    private static String escapeHtml(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#39;");
+    }
+
+    private static Map<String, String> mapOf(String k, String v) {
+        Map<String, String> m = new HashMap<>();
+        m.put(k, v);
+        return m;
+    }
+
+    private static void writeResponse(OutputStream out, int code, String contentType, byte[] body, Map<String, String> extraHeaders, boolean keepAlive) throws IOException {
+        String reason = code == 200 ? "OK" : (code == 302 ? "Found" : "Not Found");
+        StringBuilder sb = new StringBuilder();
+        sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n");
+        sb.append("Content-Type: ").append(contentType).append("\r\n");
+        sb.append("Content-Length: ").append(body.length).append("\r\n");
+        if (extraHeaders != null) {
+            for (Map.Entry<String, String> e : extraHeaders.entrySet()) {
+                sb.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+            }
+        }
+        sb.append(keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+        out.write(body);
+        out.flush();
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') break;
+            if (b != '\r') baos.write(b);
+        }
+        if (b == -1 && baos.size() == 0) return null;
+        return new String(baos.toByteArray(), StandardCharsets.US_ASCII);
+    }
+}

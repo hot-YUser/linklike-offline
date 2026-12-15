@@ -1,0 +1,183 @@
+package com.linklike.offline;
+
+import android.app.Application;
+import android.content.SharedPreferences;
+import android.content.res.AssetManager;
+import android.util.Log;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+
+/**
+ * Custom Application entrypoint injected via AndroidManifest.xml (v6.5.0).
+ * Runs BEFORE UnityPlayerActivity boots Unity:
+ *   1. Injects deterministic zero-PII DB domain seeds into Unity PlayerPrefs XML
+ *   2. Extracts clean SQLCipher DBs + plaintext masterdata_ro.sqlite (with AssetSizes)
+ *   3. Starts embedded loopback HTTP/1.1 server
+ *   4. Initializes libv65hook.so native hooks & syncs ConfigStore switches via JNI
+ */
+public final class OfflineApplication extends Application {
+    private static final String TAG = "LinkLikeBoot";
+    private static volatile LocalHttpServer serverInstance;
+    private static volatile int activePort = ConfigStore.DEFAULT_PORT;
+
+    public static int getActivePort() {
+        return activePort;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        try {
+            bootstrap();
+        } catch (Exception e) {
+            Log.e(TAG, "Offline bootstrap failed: " + e, e);
+        }
+    }
+
+    private void bootstrap() throws Exception {
+        File extFiles = getExternalFilesDir(null);
+        if (extFiles == null) extFiles = getFilesDir();
+        File mDir = new File(extFiles, "M");
+        File dDir = new File(extFiles, "D");
+        if (!mDir.exists()) mDir.mkdirs();
+        if (!dDir.exists()) dDir.mkdirs();
+
+        File offlineDir = new File(getFilesDir(), "offline");
+        if (!offlineDir.exists()) offlineDir.mkdirs();
+
+        // 1. Load seeds.json & variant.json from APK assets/offline_init/
+        String seedsText = readAssetText("offline_init/seeds.json");
+        JSONObject seedsManifest = new JSONObject(seedsText);
+        JSONObject domains = seedsManifest.getJSONObject("domains");
+
+        String variant = "v650";
+        int serverPort = ConfigStore.DEFAULT_PORT;
+        String appVersion = "6.5.0";
+        try {
+            JSONObject vj = new JSONObject(readAssetText("offline_init/variant.json"));
+            variant = vj.optString("variant", variant);
+            serverPort = vj.optInt("port", serverPort);
+            appVersion = vj.optString("app_version", appVersion);
+        } catch (Exception ignored) {
+        }
+        activePort = serverPort;
+
+        // 2. Inject fixed public seeds into Unity PlayerPrefs SharedPreferences (<pkg>.v2.playerprefs)
+        String prefsName = getPackageName() + ".v2.playerprefs";
+        SharedPreferences prefs = getSharedPreferences(prefsName, MODE_PRIVATE);
+        SharedPreferences.Editor ed = prefs.edit();
+        boolean prefsDirty = false;
+
+        Iterator<String> it = domains.keys();
+        while (it.hasNext()) {
+            String domain = it.next();
+            JSONObject d = domains.getJSONObject(domain);
+            String rawKey = d.getString("prefs_key");
+            String rawVal = d.getString("seed_b64");
+            String encKey = unityEncode(rawKey);
+            String encVal = unityEncode(rawVal);
+            if (!prefs.contains(encKey)) {
+                ed.putString(encKey, encVal);
+                prefsDirty = true;
+                Log.i(TAG, "Injected PlayerPrefs seed for domain=" + domain + " -> db=" + d.getString("db_filename"));
+            }
+        }
+        // Always pin ResourceInitializer_LastCleanedVersion to current appVersion so files/D is never wiped
+        String verKey = unityEncode("ResourceInitializer_LastCleanedVersion");
+        String verVal = unityEncode(appVersion);
+        if (!verVal.equals(prefs.getString(verKey, ""))) {
+            ed.putString(verKey, verVal);
+            prefsDirty = true;
+        }
+        if (prefsDirty) {
+            ed.commit();
+        }
+
+        // 3. Extract SQLCipher DBs to files/M/ (force-refresh masterdata on master_revision bump!)
+        boolean usePreloadedCatalog = new File(extFiles, ".preloaded_full").isFile();
+        int masterRev = seedsManifest.optInt("master_revision", 1);
+        String settingsFn = domains.getJSONObject("settings").getString("db_filename");
+        String catalogFn = domains.getJSONObject("catalog").getString("db_filename");
+        String masterFn = domains.getJSONObject("masterdata").getString("db_filename");
+
+        extractAssetIfMissing("offline_init/M/" + settingsFn, new File(mDir, settingsFn));
+        if (usePreloadedCatalog) {
+            extractAssetIfMissing("offline_init/M_preloaded/" + catalogFn, new File(mDir, catalogFn));
+        } else {
+            extractAssetIfMissing("offline_init/M/" + catalogFn, new File(mDir, catalogFn));
+        }
+
+        // Refresh BOTH encrypted M/<masterFn> and plaintext masterdata_ro.sqlite whenever master_revision changes
+        File masterEnc = new File(mDir, masterFn);
+        File masterRo = new File(offlineDir, "masterdata_ro.sqlite");
+        File masterMarker = new File(offlineDir, ".master_rev_" + masterRev);
+        if (!masterMarker.isFile() || !masterEnc.isFile() || !masterRo.isFile()) {
+            extractAssetForce("offline_init/M/" + masterFn, masterEnc);
+            extractAssetForce("offline_init/masterdata_ro.sqlite", masterRo);
+            try (FileOutputStream fos = new FileOutputStream(masterMarker)) {
+                fos.write((appVersion + ":rev" + masterRev).getBytes(StandardCharsets.UTF_8));
+            }
+            Log.i(TAG, "Refreshed masterdata DBs to revision " + masterRev);
+        }
+
+        // 4. Start embedded local HTTP server
+        ConfigStore config = new ConfigStore(this);
+        config.applyVariantInfo(variant, serverPort, appVersion);
+        SaveStore store = new SaveStore(this, masterRo);
+        AssetRouteHandler assetHandler = new AssetRouteHandler(config, extFiles);
+        M1ApiHandler apiHandler = new M1ApiHandler(store, config);
+
+        serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, apiHandler);
+        serverInstance.start();
+
+        // 5. Load libv65hook.so & install all v6.5 runtime hooks before Unity starts
+        boolean hookOk = NativeBridge.init(this, config, store, assetHandler);
+        Log.i(TAG, "OfflineApplication bootstrap complete [" + variant + " / " + getPackageName() +
+              " / hooks=" + hookOk + "]. Server on 127.0.0.1:" + serverPort);
+    }
+
+    private static String unityEncode(String s) throws Exception {
+        return URLEncoder.encode(s, "UTF-8").replace("+", "%20");
+    }
+
+    private String readAssetText(String assetPath) throws IOException {
+        AssetManager am = getAssets();
+        try (InputStream in = am.open(assetPath);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) > 0) baos.write(buf, 0, r);
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private void extractAssetIfMissing(String assetPath, File dst) throws IOException {
+        if (dst.isFile() && dst.length() > 0) return;
+        extractAssetForce(assetPath, dst);
+    }
+
+    private void extractAssetForce(String assetPath, File dst) throws IOException {
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        File tmp = new File(dst.getAbsolutePath() + ".tmp");
+        AssetManager am = getAssets();
+        try (InputStream in = am.open(assetPath);
+             FileOutputStream fos = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[65536];
+            int r;
+            while ((r = in.read(buf)) > 0) fos.write(buf, 0, r);
+        }
+        if (dst.exists()) dst.delete();
+        if (!tmp.renameTo(dst)) {
+            throw new IOException("Failed to move " + tmp + " -> " + dst);
+        }
+        Log.i(TAG, "Extracted " + assetPath + " -> " + dst + " (" + dst.length() + " B)");
+    }
+}
