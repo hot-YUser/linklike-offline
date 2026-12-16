@@ -34,6 +34,18 @@ DEFAULT_LEGACY_MAX_VOL_BYTES = 4 * 1024 * 1024 * 1024 - (4 * 1024 * 1024)  # 4 G
 DEFAULT_SEMANTIC_MAX_VOL_BYTES = 2044 * 1024 * 1024  # 2 GiB - 4 MiB (GitHub Release <2 GiB safe)
 DEFAULT_REMOTE_MIRROR = "https://github.com/hot-YUser/linklike-offline/releases/download/v6.5-assets"
 RESOURCE_VERSION = "R2606100"
+CATALOG_RAW_NAME = "qm4w3hcxdmojgwnao3zlbbneby"
+CATALOG_RAW_SIZE = 1600448
+
+
+def _default_archive() -> str:
+    env = os.environ.get("LINKLIKE_ARCHIVE")
+    if env:
+        return env
+    parent_root = Path(__file__).resolve().parents[2]
+    if (parent_root / "raw" / "base.apk").is_file():
+        return str(parent_root)
+    return "./lovelive_archive"
 
 # Official CRC32-BE directory tags decoded from catalog.sqlite column K / T
 _KNOWN_CRC_WORDS = [
@@ -263,9 +275,10 @@ def resolve_all_assets_fast_index(archive_root: Path) -> list[tuple[str, int, in
         resolved.append((name, r_val, s_val, dummy, bucket, sub_key))
         seen.add(name)
 
-    cat_raw = archive_root / "cdn" / "raw" / "qm" / "qm4w3hcxdmojgwnao3zlbbneby"
-    if cat_raw.is_file() and "qm4w3hcxdmojgwnao3zlbbneby" not in seen:
-        resolved.append(("qm4w3hcxdmojgwnao3zlbbneby", 128, cat_raw.stat().st_size, cat_raw, "core_system_ui", "catalog_manifest"))
+    cat_raw = archive_root / "cdn" / "raw" / CATALOG_RAW_NAME[:2] / CATALOG_RAW_NAME
+    if CATALOG_RAW_NAME not in seen:
+        raw_sz = cat_raw.stat().st_size if cat_raw.is_file() else CATALOG_RAW_SIZE
+        resolved.append((CATALOG_RAW_NAME, 128, raw_sz, cat_raw, "core_system_ui", "catalog_manifest"))
 
     resolved.sort(key=lambda x: x[0])
     return resolved
@@ -571,9 +584,56 @@ def cmd_merge(archive_root: Path, out_dir: Path, hardlink: bool) -> int:
     return 0
 
 
+def cmd_unpack(pack_dir: Path, out_dir: Path) -> int:
+    idx_data = (pack_dir / "assets.idx").read_bytes()
+    if not idx_data.startswith(IDX_MAGIC):
+        raise RuntimeError(f"Invalid assets.idx magic in {pack_dir}")
+    entry_count, vol_count = struct.unpack_from("<II", idx_data, len(IDX_MAGIC))
+    mf_path = pack_dir / "pack_manifest.json"
+    if mf_path.is_file():
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        pack_names = {int(p["id"]): str(p["filename"]) for p in mf.get("packs", [])}
+    else:
+        pack_names = {i: f"assets_{i:02d}.llpack" for i in range(vol_count)}
+
+    by_pack: dict[int, list[tuple[str, int, int]]] = defaultdict(list)
+    pos = len(IDX_MAGIC) + 8
+    for _ in range(entry_count):
+        name_b, pack_id, offset, size = struct.unpack_from("<26sHQQ", idx_data, pos)
+        pos += 44
+        by_pack[pack_id].append((name_b.decode("ascii"), offset, size))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    restored = 0
+    buf_size = 4 * 1024 * 1024
+    for pack_id in sorted(by_pack):
+        pack_path = pack_dir / pack_names[pack_id]
+        items = sorted(by_pack[pack_id], key=lambda x: x[1])
+        with pack_path.open("rb") as pf:
+            for name, offset, size in items:
+                sub = out_dir / name[:2]
+                sub.mkdir(exist_ok=True)
+                dst = sub / name
+                if dst.is_file() and dst.stat().st_size == size:
+                    restored += 1
+                    continue
+                pf.seek(offset)
+                rem = size
+                with dst.open("wb") as df:
+                    while rem > 0:
+                        chunk = pf.read(min(buf_size, rem))
+                        if not chunk:
+                            raise EOFError(f"Unexpected EOF in {pack_path} for {name}")
+                        df.write(chunk)
+                        rem -= len(chunk)
+                restored += 1
+    print(f"[OK] Unpacked {restored}/{entry_count} files into {out_dir}")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify, pack (.llpack), index, or merge Link! Like! offline assets.")
-    ap.add_argument("--archive", default=os.environ.get("LINKLIKE_ARCHIVE", "./lovelive_archive"), help="Read-only lovelive_archive root")
+    ap = argparse.ArgumentParser(description="Verify, pack (.llpack), unpack, index, or merge Link! Like! offline assets.")
+    ap.add_argument("--archive", default=_default_archive(), help="Read-only lovelive_archive root")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("verify", help="Verify all 54,507 catalog assets and semantic pack plan")
@@ -595,7 +655,13 @@ def main() -> int:
     p_merge.add_argument("--out-dir", required=True)
     p_merge.add_argument("--hardlink", action="store_true")
 
+    p_unpack = sub.add_parser("unpack", help="Losslessly extract single D/{xx}/{name} files from .llpack + assets.idx")
+    p_unpack.add_argument("--pack-dir", required=True)
+    p_unpack.add_argument("--out-dir", required=True)
+
     args = ap.parse_args()
+    if args.cmd == "unpack":
+        return cmd_unpack(Path(args.pack_dir), Path(args.out_dir))
     root = Path(args.archive)
     if args.cmd == "verify":
         return cmd_verify(root)

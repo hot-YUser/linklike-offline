@@ -187,8 +187,13 @@ def extract_pii_tokens(archive: str) -> list[str]:
             con.close()
         except Exception:
             pass
-    prefs = os.path.join(archive, "data", "com.oddno.lovelive", "shared_prefs", "com.oddno.lovelive.v2.playerprefs.xml")
-    if os.path.isfile(prefs):
+    for rel_prefs in (
+        os.path.join("raw", "app_private", "shared_prefs", "com.oddno.lovelive.v2.playerprefs.xml"),
+        os.path.join("data", "com.oddno.lovelive", "shared_prefs", "com.oddno.lovelive.v2.playerprefs.xml"),
+    ):
+        prefs = os.path.join(archive, rel_prefs)
+        if not os.path.isfile(prefs):
+            continue
         try:
             root = ET.parse(prefs).getroot()
             for elem in root:
@@ -442,11 +447,21 @@ def check_apk(apk: str, pkg_key: str) -> list[str]:
     return errors
 
 
+def _default_archive() -> str:
+    env = os.environ.get("LINKLIKE_ARCHIVE")
+    if env:
+        return env
+    parent_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if os.path.isfile(os.path.join(parent_root, "raw", "base.apk")):
+        return parent_root
+    return "./lovelive_archive"
+
+
 def main() -> int:
     default_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description="Verify Link! Like! v6.5.0 Ultimate Offline release APKs.")
     ap.add_argument("--repo", default=default_repo)
-    ap.add_argument("--archive", default=os.environ.get("LINKLIKE_ARCHIVE", "./lovelive_archive"))
+    ap.add_argument("--archive", default=_default_archive())
     ap.add_argument("--package", choices=["main", "offline", "all"], default="all")
     ap.add_argument("--apk", default=None, help="Explicit APK path (single package only)")
     ap.add_argument("--pack-dir", default=os.environ.get("LINKLIKE_PACK_DIR", "./LinkLikeOfflinePack"))

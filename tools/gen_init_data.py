@@ -33,6 +33,16 @@ DOMAIN_PREFS_KEYS = {
     "delete": "hG1f/EhHSbxWjvWkBSIDPYk9JtE=",
 }
 
+
+def _default_archive() -> str:
+    env = os.environ.get("LINKLIKE_ARCHIVE")
+    if env:
+        return env
+    parent_root = Path(__file__).resolve().parents[2]
+    if (parent_root / "raw" / "base.apk").is_file():
+        return str(parent_root)
+    return "./lovelive_archive"
+
 RESOURCE_VERSION = "R2606100@MVUWvzmloZqHgjY6LMlGtcDXYQ=="
 MASTER_REVISION = 3
 # 9999-12-30T14:59:59Z (23:59 JST / 22:59 UTC+8): overflow-safe across UTC-12..UTC+14 in C# DateTime.ToLocalTime()
@@ -236,7 +246,7 @@ def build_clean_catalog_plain(src_catalog: Path, dst: Path, all_downloaded: bool
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate clean offline SQLCipher DBs and seed manifest.")
-    ap.add_argument("--archive", default=os.environ.get("LINKLIKE_ARCHIVE", "./lovelive_archive"), help="Read-only archive root")
+    ap.add_argument("--archive", default=_default_archive(), help="Read-only archive root")
     ap.add_argument("--out-dir", default="./build/offline_init", help="Output directory")
     ap.add_argument(
         "--catalog-mode",

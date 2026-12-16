@@ -32,6 +32,16 @@ APP_VERSION = "6.5.5"
 VERSION_CODE = "116505"
 
 
+def _default_archive() -> str:
+    env = os.environ.get("LINKLIKE_ARCHIVE")
+    if env:
+        return env
+    parent_root = Path(__file__).resolve().parents[2]
+    if (parent_root / "raw" / "base.apk").is_file():
+        return str(parent_root)
+    return "./lovelive_archive"
+
+
 def _detect_sdk_root() -> Path:
     for env_key in ("ANDROID_SDK_ROOT", "ANDROID_HOME"):
         v = os.environ.get(env_key)
@@ -671,7 +681,7 @@ def main() -> int:
         default="all",
         help="Target package ID: main (com.oddno.lovelive), offline (com.oddno.lovelive.offline), or all",
     )
-    ap.add_argument("--archive", default=os.environ.get("LINKLIKE_ARCHIVE", "./lovelive_archive"))
+    ap.add_argument("--archive", default=_default_archive())
     ap.add_argument("--proj", default=default_proj)
     ap.add_argument("--package-id", default=None, help="Explicit Android package ID override (single target only)")
     ap.add_argument("--port", type=int, default=None, help="Override embedded HTTP server port")

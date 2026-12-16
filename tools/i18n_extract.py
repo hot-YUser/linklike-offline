@@ -10,6 +10,7 @@ Zero third-party deps are needed by i18n_check.py and i18n_pack.py.
 """
 import argparse
 import json
+import os
 import re
 import sqlite3
 import struct
@@ -33,6 +34,16 @@ NATIVE_STATIC_UI = [
 NATIVE_PATTERN_UI = [
     "データ容量：約 {0} MB",
 ]
+
+
+def _default_archive() -> str:
+    env = os.environ.get("LINKLIKE_ARCHIVE")
+    if env:
+        return env
+    parent_root = Path(__file__).resolve().parents[2]
+    if (parent_root / "raw" / "base.apk").is_file():
+        return str(parent_root)
+    return "./lovelive_archive"
 
 # Obvious editor mock / debug-only strings to exclude from translation workload
 DEV_SUBSTR_EXCLUDE = (
@@ -428,7 +439,7 @@ def sync_console_keys(locales_dir: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Extract Link! Like! JP strings into locales/ja/*.json.")
-    ap.add_argument("--archive", default="/mnt/d/lovelive_archive", help="Read-only archive path")
+    ap.add_argument("--archive", default=_default_archive(), help="Read-only archive path")
     ap.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent), help="Repository root")
     ap.add_argument("--sync-targets", action="store_true", help="Sync keys into en / zh-CN / zh-TW JSON files")
     args = ap.parse_args()
