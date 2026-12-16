@@ -28,8 +28,8 @@ import zipfile
 from pathlib import Path
 
 APP_LABEL = "リンクラ"
-APP_VERSION = "6.5.4"
-VERSION_CODE = "116504"
+APP_VERSION = "6.5.5"
+VERSION_CODE = "116505"
 
 
 def _detect_sdk_root() -> Path:

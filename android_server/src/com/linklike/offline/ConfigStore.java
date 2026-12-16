@@ -28,7 +28,7 @@ public final class ConfigStore {
     // Build identity (read from assets/offline_init/variant.json)
     public volatile String variant = "v650";
     public volatile int serverPort = DEFAULT_PORT;
-    public volatile String appVersion = "6.5.4";
+    public volatile String appVersion = "6.5.5";
     public volatile String packageId = "com.oddno.lovelive";
 
     // Language & translator preview

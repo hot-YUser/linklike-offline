@@ -43,7 +43,7 @@ public final class AssetRouteHandler {
     private static final String TAG = "LinkLikeAsset";
     private static final int ENTRY_SIZE = 44; // 26B name + 2B vol + 8B offset + 8B length
     private static final long REDIRECT_TTL_MS = 30L * 60L * 1000L; // 30 min (GitHub signed CDN URL TTL is ~60 min)
-    private static final String USER_AGENT = "LinkLikeOffline/6.5.4";
+    private static final String USER_AGENT = "LinkLikeOffline/6.5.5";
 
     public static final class PackMeta {
         public final int id;

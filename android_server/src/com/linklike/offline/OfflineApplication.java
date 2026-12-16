@@ -30,6 +30,11 @@ public final class OfflineApplication extends Application {
     private static final String TAG = "LinkLikeBoot";
     private static volatile LocalHttpServer serverInstance;
     private static volatile I18nManager i18nInstance;
+    private static volatile ConfigStore configInstance;
+    private static volatile SaveStore storeInstance;
+    private static volatile AssetRouteHandler assetHandlerInstance;
+    private static volatile PackDownloadManager packDownloaderInstance;
+    private static volatile M1ApiHandler apiHandlerInstance;
     private static volatile int activePort = ConfigStore.DEFAULT_PORT;
 
     public static int getActivePort() {
@@ -38,6 +43,30 @@ public final class OfflineApplication extends Application {
 
     public static I18nManager getI18n() {
         return i18nInstance;
+    }
+
+    public static ConfigStore getConfig() {
+        return configInstance;
+    }
+
+    public static SaveStore getSaveStore() {
+        return storeInstance;
+    }
+
+    public static AssetRouteHandler getAssetHandler() {
+        return assetHandlerInstance;
+    }
+
+    public static PackDownloadManager getPackDownloader() {
+        return packDownloaderInstance;
+    }
+
+    public static M1ApiHandler getApiHandler() {
+        return apiHandlerInstance;
+    }
+
+    public static LocalHttpServer getServer() {
+        return serverInstance;
     }
 
     @Override
@@ -71,7 +100,7 @@ public final class OfflineApplication extends Application {
 
         String variant = "v650";
         int serverPort = ConfigStore.DEFAULT_PORT;
-        String appVersion = "6.5.4";
+        String appVersion = "6.5.5";
         try {
             JSONObject vj = new JSONObject(readAssetText("offline_init/variant.json"));
             variant = vj.optString("variant", variant);
@@ -150,13 +179,18 @@ public final class OfflineApplication extends Application {
         // 4. Start embedded local HTTP server & 4-language locale manager
         ConfigStore config = new ConfigStore(this);
         config.applyVariantInfo(variant, serverPort, appVersion);
+        configInstance = config;
         I18nManager i18n = new I18nManager(this, config);
         i18nInstance = i18n;
         SaveStore store = new SaveStore(this, masterRo);
+        storeInstance = store;
         AssetRouteHandler assetHandler = new AssetRouteHandler(this, config, extFiles, i18n);
+        assetHandlerInstance = assetHandler;
         PackDownloadManager packDownloader = new PackDownloadManager(assetHandler, config, i18n);
+        packDownloaderInstance = packDownloader;
         assetHandler.setPackDownloader(packDownloader);
         M1ApiHandler apiHandler = new M1ApiHandler(store, config);
+        apiHandlerInstance = apiHandler;
 
         serverInstance = new LocalHttpServer(this, serverPort, config, store, assetHandler, packDownloader, apiHandler, i18n);
         serverInstance.start();
